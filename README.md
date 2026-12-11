@@ -74,21 +74,40 @@ reinstalação por cima**.
 
 ## Transferência de arquivos (até 1 GB por arquivo)
 
-Na aba **Transferência de arquivos**, durante a sessão:
+Na aba **Transferência de arquivos** há um gerenciador de **dois
+painéis**, estilo AnyDesk: à esquerda, **Meu computador**; à direita,
+**Computador remoto**. Nos dois dá para navegar pelas pastas (unidades,
+voltar, subir um nível, pasta do usuário, atualizar e caminho digitado),
+com nome, tamanho e data — pastas primeiro e listagem paginada para
+pasta enorme não travar. Durante a sessão:
 
-- Arraste arquivos para a área indicada ou selecione vários de uma vez;
-  eles entram numa fila e são enviados um por vez, **até 1 GB por
-  arquivo** (acima disso é recusado antes de enviar, com aviso claro).
+- Selecione arquivo(s) no painel da esquerda (Ctrl = vários) e clique
+  **Enviar →**: vão para a **pasta aberta no painel remoto**. Selecione
+  no painel da direita e clique **← Receber**: vêm para a **pasta
+  aberta neste PC**. Clique duplo numa pasta abre; num arquivo,
+  envia/recebe. Se preferir, troque o destino para a **pasta padrão**
+  (`Downloads/Acesso Remoto ON`) no seletor acima dos painéis.
+- Também continua valendo arrastar arquivos para a área indicada ou
+  selecionar vários de uma vez pelo botão; eles entram numa fila e são
+  transferidos um por vez, **até 1 GB por arquivo** (acima disso é
+  recusado antes de enviar, com aviso claro).
+- No painel remoto é só **ver, enviar e receber**: não há apagar,
+  renomear nem executar arquivo do outro PC nesta versão. Pasta sem
+  permissão mostra erro claro, e a listagem só acontece com sessão
+  ativa/autorizada e a permissão de arquivos ligada — desligada, o
+  painel remoto mostra o aviso e nada é listado nem transferido. Quem
+  está sendo navegado vê um indicador visível com botão Desconectar.
 - **Sem autorização por arquivo:** como a sessão remota já foi autorizada
   (aceite manual ou senha de acesso automático), a transferência roda
   **em segundo plano** — selecionar/arrastar já envia, sem bloquear a aba
   Tela remota nem o controle, e quem recebe **não precisa confirmar cada
   arquivo**. O progresso aparece no selo da aba, numa faixa discreta de
   atividade (com botão cancelar) e na lista da aba, nos dois lados.
-- Quem recebe grava direto na **pasta de destino configurada** (padrão:
-  `Downloads/Acesso Remoto ON`, trocável nas permissões), sem diálogo
-  "Salvar como" a cada arquivo e **sem sobrescrever** arquivo existente
-  (o novo vira `arquivo (1).ext`).
+- Quem recebe grava direto na **pasta aberta no painel de destino**
+  (ou na pasta padrão configurada, se esse modo for escolhido), sem
+  diálogo "Salvar como" a cada arquivo e **sem sobrescrever** arquivo
+  existente (o novo vira `arquivo (1).ext`). Ao concluir, o painel da
+  pasta de destino é atualizado.
 - Salvaguardas que continuam: só transfere com **sessão ativa e
   autorizada** e com a permissão "permitir transferência de arquivos" do
   host ligada (desligada, recusa com aviso); indicador visível nos dois
@@ -122,7 +141,7 @@ lados. Não há modo oculto nem inicialização silenciosa.
 3. Abra a aba **Actions**: o fluxo **Build Acesso Remoto ON (Windows .exe)**
    roda os testes e gera o executável.
 4. Baixe o artefato **Acesso-Remoto-ON-Windows** — dentro está o
-   **instalador** `Acesso-Remoto-ON-Setup-1.4.0.exe` (não é portátil).
+   **instalador** `Acesso-Remoto-ON-Setup-1.5.0.exe` (não é portátil).
 5. Rode o Setup **nos dois PCs**: assistente de instalação em português
    e **em tema preto**, com escolha da pasta, atalho na área de trabalho
    e no menu Iniciar, instalação por usuário (sem exigir administrador)
@@ -141,7 +160,7 @@ Requer Node.js 20+.
 npm install
 npm test
 npm start
-npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.4.0.exe (instalador NSIS)
+npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.5.0.exe (instalador NSIS)
 ```
 
 ## Como funciona por dentro
