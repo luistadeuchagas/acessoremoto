@@ -56,7 +56,7 @@
   "name": "acesso-remoto-on",
   "private": true,
   "scripts": {
-    "dist": "electron-builder --win nsis --x64",
+    "dist": "electron-builder --win nsis --x64 --publish never",
     "start": "electron .",
     "test": "node test/unit.test.js"
   },
