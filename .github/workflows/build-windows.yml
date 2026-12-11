@@ -1,4 +1,4 @@
-name: Build Acesso Remoto ON (Windows .exe)
+name: Build Acesso Remoto ON (instalador Windows)
 
 on:
   workflow_dispatch:
@@ -18,10 +18,25 @@ jobs:
         with:
           node-version: 20
 
-      - name: Preparar icone do aplicativo
+      - name: Preparar icone e imagens pretas do instalador
         shell: pwsh
         run: |
           [IO.File]::WriteAllBytes("build/icon.png", [Convert]::FromBase64String((Get-Content build/icon.png.b64 -Raw)))
+          [IO.File]::WriteAllBytes("build/installerHeader.bmp", [Convert]::FromBase64String((Get-Content build/installerHeader.bmp.b64 -Raw)))
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap 164, 314
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.Clear([System.Drawing.Color]::FromArgb(11, 15, 23))
+          $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(232, 237, 245))
+          $accent = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(34, 197, 94))
+          $fontBig = New-Object System.Drawing.Font "Segoe UI", 20, ([System.Drawing.FontStyle]::Bold)
+          $font = New-Object System.Drawing.Font "Segoe UI", 11
+          $g.DrawString("ON", $fontBig, $accent, 18, 28)
+          $g.DrawString("Acesso", $fontBig, $brush, 18, 70)
+          $g.DrawString("Remoto ON", $fontBig, $brush, 18, 102)
+          $g.DrawString("Windows 7 a 11", $font, $brush, 18, 150)
+          $bmp.Save("build/installerSidebar.bmp", [System.Drawing.Imaging.ImageFormat]::Bmp)
+          $g.Dispose(); $bmp.Dispose()
 
       - name: Instalar dependencias
         run: npm install
@@ -29,10 +44,10 @@ jobs:
       - name: Testes unitarios
         run: npm test
 
-      - name: Gerar executavel Windows
+      - name: Gerar instalador Windows (Setup)
         run: npm run dist
 
-      - name: Publicar o .exe para download
+      - name: Publicar o instalador para download
         uses: actions/upload-artifact@v4
         with:
           name: Acesso-Remoto-ON-Windows
