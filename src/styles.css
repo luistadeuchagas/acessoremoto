@@ -178,3 +178,45 @@ progress { width: 100%; height: 10px; }
   filter: drop-shadow(0 0 2px rgba(0,0,0,.9));
   transform: rotate(-38deg); transform-origin: 0 0;
 }
+
+/* Gerenciador de arquivos: dois painéis (meu PC ⇄ PC remoto) */
+.fm-toolbar { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+.fm-panels {
+  display: grid; grid-template-columns: 1fr auto 1fr; gap: 14px; align-items: start;
+}
+@media (max-width: 900px) { .fm-panels { grid-template-columns: 1fr; } }
+.fm-panel {
+  background: #0a1220; border: 1px solid #22304a; border-radius: 14px; padding: 14px;
+  min-width: 0;
+}
+.fm-panel h3 { margin: 0 0 10px; font-size: 15px; }
+.fm-nav { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.fm-path-row { display: flex; gap: 6px; margin-bottom: 8px; }
+.fm-path { flex: 1; font-family: Consolas, monospace; font-size: 12px; padding: 8px 10px; }
+.fm-list-head, .fm-entry {
+  display: grid; grid-template-columns: 1fr 84px 118px; gap: 8px; align-items: center;
+}
+.fm-list-head {
+  color: #9fb0c7; font-size: 11px; font-weight: 800; text-transform: uppercase;
+  padding: 4px 8px; border-bottom: 1px solid #22304a;
+}
+.fm-list {
+  list-style: none; margin: 0; padding: 0; height: 320px; overflow: auto;
+  border: 1px solid #1e2c47; border-radius: 10px; background: #070c15;
+}
+.fm-entry {
+  padding: 7px 8px; font-size: 13px; cursor: pointer; user-select: none;
+  border-bottom: 1px solid #14213a; white-space: nowrap;
+}
+.fm-entry:hover { background: #101c33; }
+.fm-entry.selected { background: #14532d; color: #dcfce7; }
+.fm-entry .fm-name { overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.fm-entry .fm-size, .fm-entry .fm-date { color: #9fb0c7; font-size: 12px; }
+.fm-entry.selected .fm-size, .fm-entry.selected .fm-date { color: #bbf7d0; }
+.fm-empty { padding: 16px; color: #9fb0c7; font-size: 13px; }
+.fm-info { min-height: 18px; margin: 8px 0; }
+.fm-actions {
+  display: flex; flex-direction: column; gap: 10px; align-items: stretch;
+  padding-top: 120px; max-width: 170px;
+}
+@media (max-width: 900px) { .fm-actions { padding-top: 0; max-width: none; } }
