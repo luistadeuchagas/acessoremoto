@@ -20,12 +20,20 @@ Compartilhe código e senha apenas com pessoas de confiança.
    **Aceitar acesso** (o pedido expira em 60 segundos).
    **Acesso automático:** se estiver ligado lá e a senha estiver certa,
    conecta direto, com aviso visível e registro da conexão.
-5. Durante a sessão: faixa vermelha de sessão ativa nos dois lados, botão
-   **Desconectar** sempre acessível, chat, transferência de arquivos com
-   confirmação, clipboard de texto, captura de tela, tela cheia, qualidade
-   adaptativa e seleção de monitor.
-6. Favoritos e sessões recentes ficam salvos localmente para reconectar
-   com um clique no código.
+5. O software tem três abas: **Início** (seu código, senhas e conectar),
+   **Tela remota** (a tela do outro computador abre dentro desta aba do
+   próprio software, sem janela separada — com tela cheia, qualidade,
+   monitor, chat e controles da sessão) e **Transferência de arquivos**.
+   Trocar de aba não interrompe a sessão nem a transferência. Durante a
+   sessão há faixa vermelha de sessão ativa nos dois lados e botão
+   **Desconectar** sempre acessível.
+6. **Favoritos:** salve nome + código do outro PC e **clique no favorito
+   para conectar direto**. Se marcar "salvar a senha de acesso
+   automático", ela fica **criptografada neste PC** e entra direto; sem
+   senha salva, o programa pede a senha num modal rápido e já conecta.
+   Dá para editar/excluir cada favorito, e as sessões recentes também
+   reconectam com um clique. Favoritos e recentes persistem entre
+   aberturas do programa.
 
 ## Acesso automático (desacompanhado)
 
@@ -33,15 +41,68 @@ Compartilhe código e senha apenas com pessoas de confiança.
 - Para ativar: em "Acesso automático", defina uma senha forte (mínimo de
   8 caracteres), clique em **Salvar senha** e ligue o interruptor. A tela
   inicial mostra claramente se está **LIGADO** ou **DESLIGADO**.
-- A senha é guardada somente como **hash scrypt com salt**, no arquivo de
-  configuração local do usuário — nunca em texto puro, nunca em log e
+- A senha é guardada somente como **hash scrypt com salt**, dentro dos
+  dados criptografados do programa — nunca em texto puro, nunca em log e
   nunca no repositório.
-- Senha errada é recusada com limite de tentativas e espera progressiva.
+- Senha errada é recusada com limite de tentativas pensado para não
+  bloquear o dono: conta **1 tentativa por pedido de conexão** (reenvios,
+  reconexões e cliques repetidos do mesmo pedido não contam), separado
+  por código de quem pede, falhas antigas expiram em 15 minutos e o
+  acerto zera o contador. Só após 5 senhas erradas seguidas há espera
+  progressiva (30s, 60s, 120s, até 5min), com mensagem clara de
+  "tentativa X de 5" / "aguarde Z segundos". Acesso automático desligado
+  ou sem senha definida não conta como tentativa errada.
 - Mesmo no acesso automático há faixa visível de sessão ativa, notificação
   com o código de quem conectou, botão de desconectar/revogar controle e
   registro local das conexões (data/hora, código remoto, manual/automático).
 - Para desativar: desligue o interruptor a qualquer momento. Para trocar a
   senha, digite a nova e clique em **Salvar senha** de novo.
+
+## Dados de conexão criptografados
+
+Código próprio, senha de sessão, configurações, favoritos (com a senha
+somente se você marcar salvar), recentes e o hash da senha de acesso
+automático ficam na **pasta de dados do usuário** do Windows, gravados
+**criptografados**: no Windows usa a proteção do sistema ligada à sua
+conta (DPAPI, via `safeStorage` do Electron); se ela não estiver
+disponível, usa AES-256-GCM com chave separada do arquivo de dados.
+Copiar só o arquivo de configuração não revela senhas. Dados antigos em
+texto puro são migrados e regravados criptografados na primeira abertura
+da versão nova. Como os dados ficam na pasta do usuário (não na pasta do
+programa), **código, senhas e favoritos sobrevivem a atualização e
+reinstalação por cima**.
+
+## Transferência de arquivos (até 1 GB por arquivo)
+
+Na aba **Transferência de arquivos**, durante a sessão:
+
+- Arraste arquivos para a área indicada ou selecione vários de uma vez;
+  eles entram numa fila e são enviados um por vez, **até 1 GB por
+  arquivo** (acima disso é recusado antes de enviar, com aviso claro).
+- **Sem autorização por arquivo:** como a sessão remota já foi autorizada
+  (aceite manual ou senha de acesso automático), a transferência roda
+  **em segundo plano** — selecionar/arrastar já envia, sem bloquear a aba
+  Tela remota nem o controle, e quem recebe **não precisa confirmar cada
+  arquivo**. O progresso aparece no selo da aba, numa faixa discreta de
+  atividade (com botão cancelar) e na lista da aba, nos dois lados.
+- Quem recebe grava direto na **pasta de destino configurada** (padrão:
+  `Downloads/Acesso Remoto ON`, trocável nas permissões), sem diálogo
+  "Salvar como" a cada arquivo e **sem sobrescrever** arquivo existente
+  (o novo vira `arquivo (1).ext`).
+- Salvaguardas que continuam: só transfere com **sessão ativa e
+  autorizada** e com a permissão "permitir transferência de arquivos" do
+  host ligada (desligada, recusa com aviso); indicador visível nos dois
+  lados com cancelar; e **registro local** de cada transferência (nome,
+  tamanho, direção, código remoto, data/hora) na aba de arquivos. Fora
+  de sessão autorizada, nada transfere.
+- A transferência vai em pedaços de 64 KB com controle de fluxo: o arquivo
+  inteiro nunca fica na memória, nem no envio nem no recebimento (gravação
+  em disco em fluxo, num arquivo temporário `.parcial`).
+- Barra de progresso com %, velocidade e tempo restante, e
+  **pausar/retomar/cancelar dos dois lados**.
+- No fim, tamanho e integridade (SHA-256) são conferidos nos dois PCs;
+  só então o `.parcial` vira o arquivo final. Cancelar, erro ou queda da
+  sessão apaga o parcial — nada fica pela metade parecendo completo.
 
 ## Permissões e funções da sessão
 
@@ -60,9 +121,16 @@ lados. Não há modo oculto nem inicialização silenciosa.
 3. Abra a aba **Actions**: o fluxo **Build Acesso Remoto ON (Windows .exe)**
    roda os testes e gera o executável.
 4. Baixe o artefato **Acesso-Remoto-ON-Windows** — dentro está o
-   `Acesso-Remoto-ON-1.0.0-portable.exe` (portátil, sem instalar).
+   **instalador** `Acesso-Remoto-ON-Setup-1.3.0.exe` (não é portátil).
+5. Rode o Setup **nos dois PCs**: assistente de instalação em português
+   e **em tema preto**, com escolha da pasta, atalho na área de trabalho
+   e no menu Iniciar, instalação por usuário (sem exigir administrador)
+   e desinstalador no Painel de Controle / Configurações do Windows.
    Na primeira vez o SmartScreen pode avisar que o app não é assinado:
    **Mais informações → Executar assim mesmo**.
+6. Para atualizar, rode o Setup novo por cima: código, senhas e favoritos
+   criptografados são mantidos. Para remover, desinstale pelo Painel de
+   Controle; os dados do usuário são preservados na desinstalação.
 
 ## Rodar localmente (desenvolvimento)
 
@@ -72,7 +140,7 @@ Requer Node.js 20+.
 npm install
 npm test
 npm start
-npm run dist   # gera dist/Acesso-Remoto-ON-1.0.0-portable.exe
+npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.3.0.exe (instalador NSIS)
 ```
 
 ## Como funciona por dentro
@@ -87,6 +155,26 @@ npm run dist   # gera dist/Acesso-Remoto-ON-1.0.0-portable.exe
 - Tela via captura de desktop do Electron (ideal 1080p/30fps, adaptativo);
   mouse/teclado injetados com `@nut-tree-fork/nut-js`, carregado sob demanda
   (se o binário nativo falhar, o app avisa e o restante continua funcionando).
+
+## Compatibilidade com Windows 7, 8, 8.1, 10 e 11
+
+| Windows | Suporte |
+|---|---|
+| 7 SP1 (64 bits) | ✅ instalador e programa |
+| 8 / 8.1 (64 bits) | ✅ instalador e programa |
+| 10 (64 bits) | ✅ instalador e programa |
+| 11 (64 bits) | ✅ instalador e programa |
+| Qualquer Windows 32 bits | ❌ fora desta versão (só x64) |
+
+Para isso o programa usa **Electron 22.3.27** — a última linha do Electron
+que ainda roda no Windows 7/8/8.1 (a 23+ abandonou esses sistemas) — com
+electron-builder 24 e instalador NSIS compatível com o Windows 7.
+**Aviso honesto:** o Electron 22 é antigo e o Chromium dele não recebe
+mais atualizações de segurança; é o preço de suportar Windows 7/8. No
+Windows 10/11 o programa funciona igual. O controle de mouse/teclado usa
+o módulo nativo do nut-js (pré-compilado N-API, carregado sob demanda):
+se ele falhar num PC específico, o app avisa e o restante (tela, chat,
+arquivos) continua funcionando.
 
 ## Limitações honestas
 
