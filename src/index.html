@@ -90,13 +90,15 @@
         <p class="hint">Dentro da sessão já autorizada, os arquivos chegam direto nessa pasta,
         em segundo plano e sem pedir autorização por arquivo. Se já existir um arquivo com o
         mesmo nome, o novo é salvo como “arquivo (1).ext”, sem sobrescrever.</p>
-        <label class="field-label" for="quality-select">Qualidade de imagem</label>
+        <label class="field-label" for="quality-select">Qualidade da transmissão</label>
         <select id="quality-select" class="input">
-          <option value="auto">Automática (adaptativa)</option>
-          <option value="high">Alta — 1080p / 30 fps</option>
-          <option value="balanced">Equilibrada — 720p / 30 fps</option>
-          <option value="fast">Rápida — 720p / 15 fps (internet lenta)</option>
+          <option value="auto">Automática — alterna 720p/480p conforme a internet</option>
+          <option value="720p">720p — até 1280×720 / 30 fps</option>
+          <option value="480p">480p — até 854×480 / 30 fps (internet lenta/oscilando)</option>
         </select>
+        <p class="hint">O controle de fluxo mantém o vídeo suave mesmo com oscilação:
+        reduz resolução/bitrate antes de travar e recupera a qualidade aos poucos
+        quando a internet melhora.</p>
       </div>
 
       <div class="settings-box">
@@ -176,9 +178,8 @@
       <label class="toolbar-label">Qualidade
         <select id="session-quality" class="input input-small">
           <option value="auto">Automática</option>
-          <option value="high">Alta</option>
-          <option value="balanced">Equilibrada</option>
-          <option value="fast">Rápida</option>
+          <option value="720p">720p</option>
+          <option value="480p">480p</option>
         </select>
       </label>
       <button id="screenshot-btn" class="btn btn-ghost btn-small" type="button">Captura de tela</button>
@@ -190,6 +191,7 @@
     </div>
     <div id="video-wrap" class="video-wrap">
       <video id="remote-video" autoplay playsinline></video>
+      <div id="local-cursor" class="local-cursor hidden" aria-hidden="true"></div>
       <div id="video-placeholder" class="video-placeholder">Aguardando a tela do parceiro…</div>
     </div>
     <div class="session-bottom">
