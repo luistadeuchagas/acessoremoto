@@ -258,7 +258,160 @@
   }
 
 
+  // ---- Qualidade de vídeo e controle de fluxo adaptativo ----
+  // Tetos pedidos: 480p (854x480, ~1 Mbps) e 720p (1280x720, ~2,2 Mbps),
+  // 30 fps alvo caindo para 20-24 fps em rede ruim para manter a fluidez.
+  var QUALITY_PROFILES = {
+    '480p': { width: 854, height: 480, fps: 30, maxBitrate: 1200000, targetBitrate: 1000000 },
+    '720p': { width: 1280, height: 720, fps: 30, maxBitrate: 2500000, targetBitrate: 2200000 }
+  };
+  // Escada adaptativa (do mais leve ao mais pesado). O Automático sobe e
+  // desce por ela; 480p/720p fixos usam a mesma escada até o seu teto.
+  var ADAPTIVE_LADDER = [
+    { label: '480p', width: 854, height: 480, fps: 20, maxBitrate: 600000 },
+    { label: '480p', width: 854, height: 480, fps: 30, maxBitrate: 1200000 },
+    { label: '720p', width: 1280, height: 720, fps: 24, maxBitrate: 1600000 },
+    { label: '720p', width: 1280, height: 720, fps: 30, maxBitrate: 2500000 }
+  ];
+
+  function normalizeQuality(value) {
+    if (value === '480p' || value === '720p' || value === 'auto') return value;
+    // Migração das opções antigas (1.3.0 e anteriores).
+    if (value === 'fast') return '480p';
+    if (value === 'balanced' || value === 'high') return '720p';
+    return 'auto';
+  }
+
+  function qualityCapLevel(mode) {
+    return normalizeQuality(mode) === '480p' ? 1 : ADAPTIVE_LADDER.length - 1;
+  }
+
+  function createAdaptiveState(mode) {
+    var cap = qualityCapLevel(mode);
+    return {
+      mode: normalizeQuality(mode),
+      // Começa no teto do modo e desce rápido se a rede não aguentar;
+      // subir de volta é gradual (histerese abaixo).
+      level: cap,
+      goodStreak: 0,
+      lastChangeAt: 0,
+      lastSampleAt: 0
+    };
+  }
+
+  // Um passo do controle de fluxo. sample (tudo opcional, medido de
+  // verdade via getStats): { lossRatio 0..1, rttMs, jitterMs,
+  // availableBitrateBps, droppedRatio 0..1, qualityLimitedByBandwidth }
+  function adaptiveStep(state, sample, nowMs) {
+    var now = Number(nowMs) || 0;
+    var cap = qualityCapLevel(state.mode);
+    if (state.level > cap) state.level = cap;
+    if (state.level < 0) state.level = 0;
+    var current = ADAPTIVE_LADDER[state.level];
+    var s = sample || {};
+    var loss = Number(s.lossRatio) || 0;
+    var rtt = Number(s.rttMs) || 0;
+    var jitter = Number(s.jitterMs) || 0;
+    var dropped = Number(s.droppedRatio) || 0;
+    var available = Number(s.availableBitrateBps) || 0;
+
+    var severe = loss > 0.12 || rtt > 600 || dropped > 0.25 ||
+      (available > 0 && available < current.maxBitrate * 0.45);
+    var bad = severe || loss > 0.05 || rtt > 350 || jitter > 60 ||
+      dropped > 0.10 || !!s.qualityLimitedByBandwidth ||
+      (available > 0 && available < current.maxBitrate * 0.8);
+    var next = ADAPTIVE_LADDER[Math.min(cap, state.level + 1)];
+    var good = !bad && loss < 0.01 && rtt > 0 && rtt < 180 && jitter < 25 &&
+      dropped < 0.02 &&
+      (available === 0 || available > next.maxBitrate * 1.25);
+
+    var changed = false, reason = 'mantém';
+    if (bad && state.level > 0 && now - state.lastChangeAt >= 1500) {
+      // Desce rápido (2 degraus se estiver muito ruim) antes de travar.
+      state.level = Math.max(0, state.level - (severe ? 2 : 1));
+      state.goodStreak = 0;
+      state.lastChangeAt = now;
+      changed = true;
+      reason = severe ? 'rede muito ruim: reduz rápido' : 'rede oscilando: reduz qualidade';
+    } else if (good && state.level < cap) {
+      state.goodStreak += 1;
+      // Histerese: só sobe com rede boa sustentada e tempo desde a
+      // última troca, um degrau por vez — sem ficar oscilando.
+      if (state.goodStreak >= 5 && now - state.lastChangeAt >= 8000) {
+        state.level += 1;
+        state.goodStreak = 0;
+        state.lastChangeAt = now;
+        changed = true;
+        reason = 'rede boa sustentada: sobe um degrau';
+      }
+    } else if (!good) {
+      state.goodStreak = 0;
+    }
+    state.lastSampleAt = now;
+    var profile = ADAPTIVE_LADDER[state.level];
+    // Bitrate efetivo acompanha a banda disponível sem passar do teto
+    // do degrau nem cair abaixo de um piso que ainda mantém o vídeo.
+    var bitrate = profile.maxBitrate;
+    if (available > 0) {
+      bitrate = Math.round(Math.min(profile.maxBitrate,
+        Math.max(300000, available * 0.85)));
+    }
+    return {
+      level: state.level, profile: profile, bitrate: bitrate,
+      changed: changed, reason: reason
+    };
+  }
+
+  // Quanto reduzir a captura para caber no teto do perfil (nunca amplia).
+  function scaleResolutionDownBy(sourceWidth, sourceHeight, profile) {
+    if (!sourceWidth || !sourceHeight || !profile) return 1;
+    var scale = Math.max(sourceWidth / profile.width, sourceHeight / profile.height);
+    return Math.max(1, Math.round(scale * 100) / 100);
+  }
+
+  // ---- Mouse rápido: coalescência e descarte de movimento velho ----
+  // Só a posição mais recente importa; movimento com sequência menor ou
+  // igual à última aplicada (ou à de um clique) é velho e é descartado.
+  function createMouseCoalescer() {
+    var pending = null;
+    var lastSeq = 0;
+    return {
+      offer: function (seq, x, y) {
+        if (seq <= lastSeq) return false;
+        pending = { seq: seq, x: x, y: y }; // substitui: sem fila de velhos
+        return true;
+      },
+      take: function () {
+        var item = pending;
+        pending = null;
+        if (item) lastSeq = Math.max(lastSeq, item.seq);
+        return item;
+      },
+      // Clique/roda/tecla confiável: invalida movimentos anteriores.
+      barrier: function (seq) {
+        if (seq > lastSeq) lastSeq = seq;
+        if (pending && pending.seq <= seq) pending = null;
+      },
+      acceptRemote: function (seq) {
+        if (seq <= lastSeq) return false;
+        lastSeq = seq;
+        return true;
+      },
+      lastSeq: function () { return lastSeq; },
+      hasPending: function () { return !!pending; }
+    };
+  }
+
+
   return {
+    QUALITY_PROFILES: QUALITY_PROFILES,
+    ADAPTIVE_LADDER: ADAPTIVE_LADDER,
+    normalizeQuality: normalizeQuality,
+    qualityCapLevel: qualityCapLevel,
+    createAdaptiveState: createAdaptiveState,
+    adaptiveStep: adaptiveStep,
+    scaleResolutionDownBy: scaleResolutionDownBy,
+    createMouseCoalescer: createMouseCoalescer,
     uniqueFileName: uniqueFileName,
     normalizeFavorite: normalizeFavorite,
     upsertFavorite: upsertFavorite,
