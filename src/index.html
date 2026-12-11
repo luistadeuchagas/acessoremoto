@@ -25,6 +25,19 @@
     <button id="banner-disconnect" class="btn btn-danger btn-small" type="button">Desconectar agora</button>
   </div>
 
+
+  <nav class="tabs" role="tablist" aria-label="Áreas do software">
+    <button class="tab tab-active" type="button" role="tab" data-tab="inicio">Início</button>
+    <button class="tab" type="button" role="tab" data-tab="tela">Tela remota <span id="tab-tela-badge" class="tab-badge hidden">AO VIVO</span></button>
+    <button class="tab" type="button" role="tab" data-tab="arquivos">Transferência de arquivos <span id="tab-arquivos-badge" class="tab-badge hidden">●</span></button>
+  </nav>
+
+  <div id="transfer-strip" class="transfer-strip hidden" role="status">
+    <span id="transfer-strip-text"></span>
+    <button id="transfer-strip-cancel" class="btn btn-danger btn-small" type="button">Cancelar transferência</button>
+  </div>
+
+  <div id="tab-inicio" class="tab-panel">
   <main class="layout">
     <section class="card">
       <h2>Este computador</h2>
@@ -51,7 +64,7 @@
           <h3>Acesso automático</h3>
           <span id="unattended-pill" class="pill pill-off">DESLIGADO</span>
         </div>
-        <p class="hint">Com ele ligado, quem tiver seu código + esta senha entra sem o clique em Aceitar. Fica desligado por padrão e não existe senha de fábrica. A senha é guardada só como hash (scrypt) neste PC.</p>
+        <p class="hint">Com ele ligado, quem tiver seu código + esta senha entra sem o clique em Aceitar. Fica desligado por padrão e não existe senha de fábrica. A senha é guardada só como hash (scrypt) neste PC, dentro dos dados criptografados do programa.</p>
         <label class="field-label" for="unattended-password-input">Senha de acesso automático definida por você</label>
         <div class="code-row">
           <input id="unattended-password-input" class="input grow" type="password" autocomplete="new-password" placeholder="Mínimo de 8 caracteres" />
@@ -68,6 +81,15 @@
         <label class="switch-row"><input id="perm-control" type="checkbox" checked /> <span>Permitir controle de mouse e teclado</span></label>
         <label class="switch-row"><input id="perm-files" type="checkbox" checked /> <span>Permitir transferência de arquivos</span></label>
         <label class="switch-row"><input id="perm-clipboard" type="checkbox" checked /> <span>Sincronizar área de transferência (texto)</span></label>
+        <label class="field-label">Pasta onde os arquivos recebidos são salvos</label>
+        <p class="hint" id="download-folder">Downloads/Acesso Remoto ON (padrão)</p>
+        <div class="code-row">
+          <button id="choose-download-folder" class="btn btn-ghost" type="button">Escolher pasta…</button>
+          <button id="reset-download-folder" class="btn btn-ghost" type="button">Voltar ao padrão</button>
+        </div>
+        <p class="hint">Dentro da sessão já autorizada, os arquivos chegam direto nessa pasta,
+        em segundo plano e sem pedir autorização por arquivo. Se já existir um arquivo com o
+        mesmo nome, o novo é salvo como “arquivo (1).ext”, sem sobrescrever.</p>
         <label class="field-label" for="quality-select">Qualidade de imagem</label>
         <select id="quality-select" class="input">
           <option value="auto">Automática (adaptativa)</option>
@@ -101,11 +123,28 @@
       <p id="connect-status" class="hint" role="status"></p>
 
       <div class="settings-box">
-        <h3>Favoritos</h3>
-        <div class="code-row">
-          <input id="favorite-name" class="input grow" placeholder="Nome (ex.: PC do escritório)" />
-          <button id="add-favorite" class="btn btn-ghost" type="button">Adicionar código acima</button>
+        <h3>Favoritos — clique e conecta</h3>
+        <p class="hint">Salve nome + código do outro PC. Ao <strong>clicar no favorito</strong>, ele já conecta.
+        Se você marcar salvar a senha de acesso automático, ela fica <strong>criptografada neste PC</strong>
+        (proteção do Windows/DPAPI) e a conexão entra direto; sem senha salva, o programa pede a senha na hora.</p>
+        <label class="field-label" for="favorite-name">Nome do favorito</label>
+        <input id="favorite-name" class="input" placeholder="Nome (ex.: PC do escritório)" />
+        <label class="field-label" for="favorite-mode">Tipo de senha deste favorito</label>
+        <select id="favorite-mode" class="input">
+          <option value="unattended">Senha de acesso automático (entra direto)</option>
+          <option value="session">Senha de sessão (o parceiro aceita na tela dele)</option>
+        </select>
+        <label class="switch-row">
+          <input id="favorite-save-password" type="checkbox" />
+          <span>Salvar a senha de acesso automático (criptografada neste PC)</span>
+        </label>
+        <input id="favorite-password" class="input" type="password" autocomplete="off"
+          placeholder="Senha de acesso automático deste favorito" />
+        <div class="code-row favorite-actions">
+          <button id="add-favorite" class="btn btn-primary grow" type="button">Salvar favorito</button>
+          <button id="cancel-edit-favorite" class="btn btn-ghost hidden" type="button">Cancelar edição</button>
         </div>
+        <p class="hint">Usa o código digitado em “Código do parceiro” acima. Editar/excluir fica em cada favorito da lista.</p>
         <ul id="favorites-list" class="peer-list"></ul>
         <h3>Sessões recentes</h3>
         <ul id="recent-list" class="peer-list"></ul>
@@ -117,8 +156,16 @@
       </div>
     </section>
   </main>
+  </div>
 
-  <section id="session-area" class="session-area hidden">
+  <div id="tab-tela" class="tab-panel hidden">
+  <section id="session-area" class="session-area">
+    <div id="no-session" class="card no-session">
+      <h2>Nenhuma sessão ativa</h2>
+      <p class="hint">Conecte-se a outro computador na aba <strong>Início</strong> (ou aceite um pedido de acesso).
+      A tela do outro computador abre aqui, nesta aba do software — sem janela separada.
+      Trocar de aba não interrompe a sessão nem a transferência de arquivos.</p>
+    </div>
     <div class="session-toolbar">
       <strong id="session-title">Sessão</strong>
       <span id="session-stats" class="hint-inline"></span>
@@ -135,7 +182,7 @@
         </select>
       </label>
       <button id="screenshot-btn" class="btn btn-ghost btn-small" type="button">Captura de tela</button>
-      <button id="files-btn" class="btn btn-ghost btn-small" type="button">Arquivos</button>
+      <button id="files-btn" class="btn btn-ghost btn-small" type="button">Aba de arquivos</button>
       <button id="clipboard-btn" class="btn btn-ghost btn-small" type="button">Enviar clipboard</button>
       <button id="restart-btn" class="btn btn-ghost btn-small" type="button">Reiniciar PC remoto</button>
       <button id="fullscreen-btn" class="btn btn-ghost btn-small" type="button">Tela cheia</button>
@@ -157,6 +204,7 @@
       <p class="hint session-hint">Clique na tela para controlar. Mouse, roda e teclado são enviados ao parceiro enquanto o controle estiver permitido por ele. Ctrl+Alt+Del e telas de logon/UAC não são acessíveis nesta versão.</p>
     </div>
   </section>
+  </div>
 
   <!-- Aceite manual -->
   <div id="consent-modal" class="modal hidden" role="dialog" aria-modal="true">
@@ -171,13 +219,21 @@
     </div>
   </div>
 
-  <!-- Gerenciador de arquivos -->
-  <div id="files-modal" class="modal hidden" role="dialog" aria-modal="true">
-    <div class="modal-card modal-wide">
+  <!-- Transferência de arquivos: aba separada, até 1 GB por arquivo -->
+  <div id="tab-arquivos" class="tab-panel hidden">
+    <section class="card files-card">
       <h2>Transferência de arquivos</h2>
+      <p class="hint">Envie e receba arquivos de <strong>até 1 GB por arquivo</strong> durante a sessão.
+      Como a sessão remota já foi autorizada, a transferência roda <strong>em segundo plano, sem
+      pedir autorização por arquivo</strong> e sem bloquear a aba Tela remota nem o controle —
+      é só selecionar/arrastar que já envia. Quem recebe grava direto na pasta de destino
+      configurada (padrão: Downloads/Acesso Remoto ON), sem sobrescrever arquivo existente.
+      Progresso, velocidade, tempo restante e pausar/cancelar ficam aqui, no selo da aba e na
+      faixa de atividade. Só transfere com sessão ativa e a permissão de arquivos do host ligada.</p>
+      <div id="drop-zone" class="drop-zone">Arraste arquivos para cá ou selecione abaixo</div>
       <div class="file-panels">
         <div>
-          <h3>Este computador</h3>
+          <h3>Enviar deste computador</h3>
           <input id="file-input" type="file" multiple />
           <ul id="file-queue" class="file-list"></ul>
           <button id="send-files" class="btn btn-primary" type="button">Enviar selecionados</button>
@@ -185,16 +241,17 @@
         <div>
           <h3>Recebidos do parceiro</h3>
           <ul id="file-received" class="file-list"></ul>
-          <p class="hint">Cada arquivo recebido pede a sua confirmação antes de baixar. Limite de 25 MB por arquivo.</p>
+          <p class="hint">Os arquivos recebidos são salvos automaticamente na pasta de destino, com indicador visível e botão cancelar enquanto transferem.</p>
         </div>
       </div>
-      <div class="modal-actions">
-        <button id="files-close" class="btn btn-ghost" type="button">Fechar</button>
+      <div class="settings-box">
+        <h3>Registro de transferências neste PC</h3>
+        <ul id="transfer-log" class="log-list"><li class="hint">Nenhuma transferência registrada.</li></ul>
       </div>
-    </div>
+    </section>
   </div>
 
-  <!-- Confirmação genérica (arquivo / reinício) -->
+  <!-- Confirmação genérica  <!-- Confirmação genérica (arquivo / reinício) -->
   <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <h2 id="confirm-title">Confirmar</h2>
@@ -202,6 +259,25 @@
       <div class="modal-actions">
         <button id="confirm-no" class="btn btn-ghost" type="button">Cancelar</button>
         <button id="confirm-yes" class="btn btn-danger" type="button">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Senha rápida ao clicar num favorito sem senha salva -->
+  <div id="favorite-password-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h2 id="favorite-password-title">Conectar</h2>
+      <label class="field-label" for="favorite-password-mode">Tipo de senha</label>
+      <select id="favorite-password-mode" class="input">
+        <option value="unattended">Senha de acesso automático</option>
+        <option value="session">Senha de sessão</option>
+      </select>
+      <label class="field-label" for="favorite-password-input">Senha</label>
+      <input id="favorite-password-input" class="input" type="password" autocomplete="off"
+        placeholder="Digite a senha e conecte" />
+      <div class="modal-actions">
+        <button id="favorite-password-cancel" class="btn btn-ghost" type="button">Cancelar</button>
+        <button id="favorite-password-connect" class="btn btn-primary" type="button">Conectar</button>
       </div>
     </div>
   </div>
