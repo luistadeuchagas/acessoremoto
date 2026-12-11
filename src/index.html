@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' wss://0.peerjs.com https://0.peerjs.com" />
+  <title>Acesso Remoto ON</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">ON</div>
+      <div>
+        <h1>Acesso Remoto ON</h1>
+        <p>Controle remoto entre dois computadores, sempre com autorização</p>
+      </div>
+    </div>
+    <div id="connection-pill" class="pill pill-off">● Inicializando…</div>
+  </header>
+
+  <div id="session-banner" class="session-banner hidden">
+    <strong>⚠ Sessão remota ativa</strong>
+    <span id="session-banner-text"></span>
+    <button id="banner-disconnect" class="btn btn-danger btn-small" type="button">Desconectar agora</button>
+  </div>
+
+  <main class="layout">
+    <section class="card">
+      <h2>Este computador</h2>
+      <p class="hint">Passe o código e uma das senhas para quem vai acessar. A pessoa só entra com o seu aceite — ou, se você ligar, com a senha de acesso automático que você definiu.</p>
+
+      <label class="field-label">Seu código de acesso</label>
+      <div class="code-row">
+        <div id="my-code" class="code-display">--- --- ---</div>
+        <button id="copy-code" class="btn btn-ghost" type="button">Copiar</button>
+      </div>
+
+      <label class="field-label">Senha de sessão <span class="hint-inline">(temporária — pede o seu aceite)</span></label>
+      <div class="code-row">
+        <div id="session-password" class="password-display">••••••••</div>
+        <button id="copy-session-password" class="btn btn-ghost" type="button">Copiar</button>
+        <button id="renew-session-password" class="btn btn-ghost" type="button">Renovar</button>
+      </div>
+
+      <label class="field-label" for="monitor-select">Monitor compartilhado</label>
+      <select id="monitor-select" class="input"></select>
+
+      <div class="settings-box">
+        <div class="settings-head">
+          <h3>Acesso automático</h3>
+          <span id="unattended-pill" class="pill pill-off">DESLIGADO</span>
+        </div>
+        <p class="hint">Com ele ligado, quem tiver seu código + esta senha entra sem o clique em Aceitar. Fica desligado por padrão e não existe senha de fábrica. A senha é guardada só como hash (scrypt) neste PC.</p>
+        <label class="field-label" for="unattended-password-input">Senha de acesso automático definida por você</label>
+        <div class="code-row">
+          <input id="unattended-password-input" class="input grow" type="password" autocomplete="new-password" placeholder="Mínimo de 8 caracteres" />
+          <button id="save-unattended-password" class="btn btn-ghost" type="button">Salvar senha</button>
+        </div>
+        <label class="switch-row">
+          <input id="unattended-enabled" type="checkbox" />
+          <span>Permitir acesso automático com essa senha</span>
+        </label>
+      </div>
+
+      <div class="settings-box">
+        <h3>Permissões da sessão</h3>
+        <label class="switch-row"><input id="perm-control" type="checkbox" checked /> <span>Permitir controle de mouse e teclado</span></label>
+        <label class="switch-row"><input id="perm-files" type="checkbox" checked /> <span>Permitir transferência de arquivos</span></label>
+        <label class="switch-row"><input id="perm-clipboard" type="checkbox" checked /> <span>Sincronizar área de transferência (texto)</span></label>
+        <label class="field-label" for="quality-select">Qualidade de imagem</label>
+        <select id="quality-select" class="input">
+          <option value="auto">Automática (adaptativa)</option>
+          <option value="high">Alta — 1080p / 30 fps</option>
+          <option value="balanced">Equilibrada — 720p / 30 fps</option>
+          <option value="fast">Rápida — 720p / 15 fps (internet lenta)</option>
+        </select>
+      </div>
+
+      <div class="settings-box">
+        <h3>Registro de conexões neste PC</h3>
+        <ul id="connection-log" class="log-list"><li class="hint">Nenhuma conexão registrada.</li></ul>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Conectar a outro computador</h2>
+      <label class="field-label" for="partner-code">Código do parceiro</label>
+      <input id="partner-code" class="input code-input" inputmode="numeric" autocomplete="off" placeholder="123 456 789" />
+
+      <label class="field-label" for="partner-mode">Tipo de senha</label>
+      <select id="partner-mode" class="input">
+        <option value="session">Senha de sessão (o parceiro aceita na tela dele)</option>
+        <option value="unattended">Senha de acesso automático (entra direto, se estiver ligado lá)</option>
+      </select>
+
+      <label class="field-label" for="partner-password">Senha</label>
+      <input id="partner-password" class="input" type="password" autocomplete="off" placeholder="Digite a senha recebida" />
+
+      <button id="connect-btn" class="btn btn-primary btn-big" type="button">Conectar</button>
+      <p id="connect-status" class="hint" role="status"></p>
+
+      <div class="settings-box">
+        <h3>Favoritos</h3>
+        <div class="code-row">
+          <input id="favorite-name" class="input grow" placeholder="Nome (ex.: PC do escritório)" />
+          <button id="add-favorite" class="btn btn-ghost" type="button">Adicionar código acima</button>
+        </div>
+        <ul id="favorites-list" class="peer-list"></ul>
+        <h3>Sessões recentes</h3>
+        <ul id="recent-list" class="peer-list"></ul>
+      </div>
+
+      <div class="settings-box">
+        <h3>Atividade</h3>
+        <ul id="activity-log" class="log-list"></ul>
+      </div>
+    </section>
+  </main>
+
+  <section id="session-area" class="session-area hidden">
+    <div class="session-toolbar">
+      <strong id="session-title">Sessão</strong>
+      <span id="session-stats" class="hint-inline"></span>
+      <span class="spacer"></span>
+      <label class="toolbar-label">Monitor
+        <select id="remote-monitor-select" class="input input-small"></select>
+      </label>
+      <label class="toolbar-label">Qualidade
+        <select id="session-quality" class="input input-small">
+          <option value="auto">Automática</option>
+          <option value="high">Alta</option>
+          <option value="balanced">Equilibrada</option>
+          <option value="fast">Rápida</option>
+        </select>
+      </label>
+      <button id="screenshot-btn" class="btn btn-ghost btn-small" type="button">Captura de tela</button>
+      <button id="files-btn" class="btn btn-ghost btn-small" type="button">Arquivos</button>
+      <button id="clipboard-btn" class="btn btn-ghost btn-small" type="button">Enviar clipboard</button>
+      <button id="restart-btn" class="btn btn-ghost btn-small" type="button">Reiniciar PC remoto</button>
+      <button id="fullscreen-btn" class="btn btn-ghost btn-small" type="button">Tela cheia</button>
+      <button id="disconnect-btn" class="btn btn-danger btn-small" type="button">Desconectar</button>
+    </div>
+    <div id="video-wrap" class="video-wrap">
+      <video id="remote-video" autoplay playsinline></video>
+      <div id="video-placeholder" class="video-placeholder">Aguardando a tela do parceiro…</div>
+    </div>
+    <div class="session-bottom">
+      <div class="chat-box">
+        <h3>Chat da sessão</h3>
+        <ul id="chat-list" class="chat-list"></ul>
+        <form id="chat-form" class="code-row">
+          <input id="chat-input" class="input grow" placeholder="Mensagem para o parceiro" autocomplete="off" />
+          <button class="btn btn-primary" type="submit">Enviar</button>
+        </form>
+      </div>
+      <p class="hint session-hint">Clique na tela para controlar. Mouse, roda e teclado são enviados ao parceiro enquanto o controle estiver permitido por ele. Ctrl+Alt+Del e telas de logon/UAC não são acessíveis nesta versão.</p>
+    </div>
+  </section>
+
+  <!-- Aceite manual -->
+  <div id="consent-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h2>Pedido de acesso remoto</h2>
+      <p>O computador <strong id="consent-code"></strong> quer acessar este PC com a senha de sessão.</p>
+      <p class="hint">Se você aceitar, a pessoa verá sua tela e — se a permissão estiver ligada — controlará mouse e teclado. Você pode desconectar a qualquer momento. O pedido expira em <span id="consent-countdown">60</span>s.</p>
+      <div class="modal-actions">
+        <button id="consent-reject" class="btn btn-ghost" type="button">Recusar</button>
+        <button id="consent-accept" class="btn btn-primary" type="button">Aceitar acesso</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Gerenciador de arquivos -->
+  <div id="files-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <h2>Transferência de arquivos</h2>
+      <div class="file-panels">
+        <div>
+          <h3>Este computador</h3>
+          <input id="file-input" type="file" multiple />
+          <ul id="file-queue" class="file-list"></ul>
+          <button id="send-files" class="btn btn-primary" type="button">Enviar selecionados</button>
+        </div>
+        <div>
+          <h3>Recebidos do parceiro</h3>
+          <ul id="file-received" class="file-list"></ul>
+          <p class="hint">Cada arquivo recebido pede a sua confirmação antes de baixar. Limite de 25 MB por arquivo.</p>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button id="files-close" class="btn btn-ghost" type="button">Fechar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirmação genérica (arquivo / reinício) -->
+  <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h2 id="confirm-title">Confirmar</h2>
+      <p id="confirm-text"></p>
+      <div class="modal-actions">
+        <button id="confirm-no" class="btn btn-ghost" type="button">Cancelar</button>
+        <button id="confirm-yes" class="btn btn-danger" type="button">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script src="lib.js"></script>
+  <script src="../node_modules/peerjs/dist/peerjs.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
