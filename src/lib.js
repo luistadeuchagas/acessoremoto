@@ -127,7 +127,152 @@
     };
   }
 
+  // ---- Transferência de arquivos (até 1 GB por arquivo) ----
+  var MAX_FILE_BYTES = 1024 * 1024 * 1024; // 1 GB
+  var FILE_CHUNK_BYTES = 64 * 1024;
+
+  function isFileSizeAllowed(size) {
+    var n = Number(size);
+    return isFinite(n) && n >= 0 && n <= MAX_FILE_BYTES;
+  }
+
+  function formatBytes(bytes) {
+    var n = Number(bytes) || 0;
+    if (n < 1024) return n + ' B';
+    var units = ['KB', 'MB', 'GB'];
+    var value = n;
+    for (var i = 0; i < units.length; i++) {
+      value /= 1024;
+      if (value < 1024 || i === units.length - 1) {
+        return (value >= 100 ? value.toFixed(0) : value.toFixed(1)).replace('.', ',') + ' ' + units[i];
+      }
+    }
+    return n + ' B';
+  }
+
+  // Plano de fatiamento sem carregar o arquivo inteiro na memória.
+  function chunkPlan(size, chunkBytes) {
+    var total = Math.max(0, Number(size) || 0);
+    var chunk = Math.max(1, Number(chunkBytes) || FILE_CHUNK_BYTES);
+    var count = total === 0 ? 0 : Math.ceil(total / chunk);
+    return {
+      chunkBytes: chunk,
+      count: count,
+      lastChunkBytes: count === 0 ? 0 : total - (count - 1) * chunk
+    };
+  }
+
+  function chunkRange(size, index, chunkBytes) {
+    var chunk = Math.max(1, Number(chunkBytes) || FILE_CHUNK_BYTES);
+    var start = index * chunk;
+    var end = Math.min(Number(size) || 0, start + chunk);
+    return { start: start, end: end, length: Math.max(0, end - start) };
+  }
+
+  // Progresso, velocidade média e tempo restante estimado.
+  function transferProgress(doneBytes, totalBytes, startedAtMs, nowMs) {
+    var done = Math.max(0, Number(doneBytes) || 0);
+    var total = Math.max(0, Number(totalBytes) || 0);
+    var elapsedSec = Math.max(0.001, ((Number(nowMs) || 0) - (Number(startedAtMs) || 0)) / 1000);
+    var speedBps = done / elapsedSec;
+    var remaining = Math.max(0, total - done);
+    return {
+      percent: total === 0 ? 100 : Math.min(100, Math.floor(done / total * 100)),
+      speedBps: speedBps,
+      etaSec: remaining === 0 ? 0 : (speedBps > 0 ? remaining / speedBps : null)
+    };
+  }
+
+  function formatEta(etaSec) {
+    if (etaSec === null || etaSec === undefined || !isFinite(etaSec)) return '—';
+    var s = Math.ceil(etaSec);
+    if (s < 60) return s + 's';
+    var m = Math.floor(s / 60);
+    if (m < 60) return m + 'min ' + (s % 60) + 's';
+    return Math.floor(m / 60) + 'h ' + (m % 60) + 'min';
+  }
+
+  // Nome seguro para salvar (sem caminho, sem caracteres inválidos no Windows).
+  function sanitizeFileName(name) {
+    var base = String(name || 'arquivo').split(/[\\/]/).pop()
+      .replace(/[<>:"|?*\u0000-\u001f]/g, '_').trim();
+    if (!base || base === '.' || base === '..') base = 'arquivo';
+    return base.slice(0, 180);
+  }
+
+  // ---- Favoritos (nome + código; senha só se o usuário marcar salvar) ----
+  function normalizeFavorite(item) {
+    if (!item || !isValidCode(item.code)) return null;
+    var mode = item.mode === 'unattended' ? 'unattended' : 'session';
+    var fav = {
+      id: String(item.id || normalizeCode(item.code)),
+      name: String(item.name || '').trim().slice(0, 60),
+      code: normalizeCode(item.code),
+      mode: mode
+    };
+    // Senha somente quando o usuário pediu para salvar (savePassword).
+    if (item.savePassword && item.password) {
+      fav.savePassword = true;
+      fav.password = String(item.password);
+    }
+    return fav;
+  }
+
+  function upsertFavorite(list, item) {
+    var fav = normalizeFavorite(item);
+    if (!fav) return (list || []).slice();
+    var rest = (list || []).map(normalizeFavorite).filter(Boolean)
+      .filter(function (f) { return f.id !== fav.id && f.code !== fav.code; });
+    return [fav].concat(rest).slice(0, 24);
+  }
+
+  function removeFavorite(list, id) {
+    return (list || []).map(normalizeFavorite).filter(Boolean)
+      .filter(function (f) { return f.id !== String(id); });
+  }
+
+  // O que acontece ao clicar num favorito: conectar direto (com senha
+  // salva) ou pedir a senha num modal rápido.
+  function favoriteConnectPlan(item) {
+    var fav = normalizeFavorite(item);
+    if (!fav) return { action: 'invalid' };
+    if (fav.savePassword && fav.password) {
+      return { action: 'connect', code: fav.code, mode: fav.mode, password: fav.password };
+    }
+    return { action: 'ask-password', code: fav.code, mode: fav.mode };
+  }
+
+
+  // Nome que não sobrescreve existente: "arquivo.pdf" -> "arquivo (1).pdf"
+  function uniqueFileName(name, exists) {
+    var clean = sanitizeFileName(name);
+    if (!exists(clean)) return clean;
+    var dot = clean.lastIndexOf('.');
+    var base = dot > 0 ? clean.slice(0, dot) : clean;
+    var ext = dot > 0 ? clean.slice(dot) : '';
+    for (var i = 1; i < 10000; i++) {
+      var candidate = base + ' (' + i + ')' + ext;
+      if (!exists(candidate)) return candidate;
+    }
+    return base + ' (' + Date.now() + ')' + ext;
+  }
+
+
   return {
+    uniqueFileName: uniqueFileName,
+    normalizeFavorite: normalizeFavorite,
+    upsertFavorite: upsertFavorite,
+    removeFavorite: removeFavorite,
+    favoriteConnectPlan: favoriteConnectPlan,
+    MAX_FILE_BYTES: MAX_FILE_BYTES,
+    FILE_CHUNK_BYTES: FILE_CHUNK_BYTES,
+    isFileSizeAllowed: isFileSizeAllowed,
+    formatBytes: formatBytes,
+    chunkPlan: chunkPlan,
+    chunkRange: chunkRange,
+    transferProgress: transferProgress,
+    formatEta: formatEta,
+    sanitizeFileName: sanitizeFileName,
     generateCode: generateCode,
     formatCode: formatCode,
     normalizeCode: normalizeCode,
