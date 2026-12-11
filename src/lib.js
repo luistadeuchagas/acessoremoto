@@ -403,7 +403,137 @@
   }
 
 
+  // ---- Gerenciador de arquivos: pastas dos dois computadores ----
+  // Caminhos Windows absolutos ("C:\Users\..."). Pedidos de listagem e
+  // de transferência vindos do parceiro passam por esta validação:
+  // nada de caminho relativo, curinga, dispositivo (\\.\...) ou rede
+  // UNC (\\servidor\...) — só pastas/arquivos locais do próprio PC,
+  // dentro da sessão já autorizada e com a permissão de arquivos ligada.
+  var DIR_PAGE_SIZE = 200;
+  var DIR_PAGE_MAX = 500;
+
+  function normalizeWindowsPath(value) {
+    if (value === null || value === undefined) return null;
+    var raw = String(value).trim();
+    if (!raw || raw.length > 1024) return null;
+    if (/[\u0000-\u001f<>"|?*]/.test(raw)) return null;
+    var p = raw.replace(/\//g, '\\');
+    if (p.indexOf('\\\\') === 0) return null; // UNC/dispositivo: fora
+    var drive = /^([A-Za-z]):\\?(.*)$/.exec(p);
+    if (!drive) return null; // relativo ou sem unidade: fora
+    var rest = drive[2] || '';
+    if (rest.indexOf(':') >= 0) return null;
+    var parts = rest.split('\\').filter(function (part) { return part && part !== '.'; });
+    // ".." é resolvido aqui, sem deixar o caminho escapar da unidade.
+    var resolved = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] === '..') resolved.pop();
+      else resolved.push(parts[i]);
+    }
+    var root = drive[1].toUpperCase() + ':\\';
+    return resolved.length ? root + resolved.join('\\') : root;
+  }
+
+  function isDriveRoot(p) { return /^[A-Za-z]:\\$/.test(String(p || '')); }
+
+  // Pasta acima; na raiz da unidade, volta para a lista de unidades (null).
+  function parentWindowsPath(value) {
+    var p = normalizeWindowsPath(value);
+    if (!p || isDriveRoot(p)) return null;
+    var cut = p.lastIndexOf('\\');
+    if (cut <= 2) return p.slice(0, 3);
+    return p.slice(0, cut);
+  }
+
+  function joinWindowsPath(folder, name) {
+    var base = normalizeWindowsPath(folder);
+    var clean = String(name || '');
+    if (!base || !clean || clean === '.' || clean === '..' ||
+        /[\\/:*?"<>|\u0000-\u001f]/.test(clean)) return null;
+    return (isDriveRoot(base) ? base : base + '\\') + clean;
+  }
+
+  // O caminho final está dentro da pasta pedida (sem travessia)?
+  function isPathInsideFolder(folder, candidate) {
+    var base = normalizeWindowsPath(folder);
+    var target = normalizeWindowsPath(candidate);
+    if (!base || !target) return false;
+    if (target === base) return true;
+    var prefix = isDriveRoot(base) ? base : base + '\\';
+    return target.toLowerCase().indexOf(prefix.toLowerCase()) === 0;
+  }
+
+  // Valida um pedido de listagem (local ou vindo do parceiro).
+  // path vazio/null = lista de unidades. Retorna null se inválido.
+  function validateListRequest(request) {
+    var req = request || {};
+    var offset = Math.max(0, Math.floor(Number(req.offset) || 0));
+    var limit = Math.floor(Number(req.limit) || DIR_PAGE_SIZE);
+    if (limit < 1) limit = DIR_PAGE_SIZE;
+    if (limit > DIR_PAGE_MAX) limit = DIR_PAGE_MAX;
+    if (req.path === null || req.path === undefined || req.path === '' ||
+        req.path === 'drives') {
+      return { path: null, offset: offset, limit: limit };
+    }
+    var p = normalizeWindowsPath(req.path);
+    if (!p) return null;
+    return { path: p, offset: offset, limit: limit };
+  }
+
+  // Pastas primeiro, depois arquivos; nome em ordem natural (pt-BR).
+  function sortDirEntries(entries) {
+    return (entries || []).slice().sort(function (a, b) {
+      var da = a && a.type === 'dir' ? 0 : 1;
+      var db = b && b.type === 'dir' ? 0 : 1;
+      if (da !== db) return da - db;
+      return String((a && a.name) || '').localeCompare(
+        String((b && b.name) || ''), 'pt-BR', { numeric: true, sensitivity: 'base' });
+    });
+  }
+
+  // Uma página da listagem (pasta enorme não trava nem estoura o canal).
+  function paginateEntries(entries, offset, limit) {
+    var all = entries || [];
+    var start = Math.min(Math.max(0, Math.floor(Number(offset) || 0)), all.length);
+    var size = Math.min(Math.max(1, Math.floor(Number(limit) || DIR_PAGE_SIZE)), DIR_PAGE_MAX);
+    var page = all.slice(start, start + size);
+    return {
+      entries: page,
+      total: all.length,
+      offset: start,
+      limit: size,
+      hasMore: start + page.length < all.length
+    };
+  }
+
+  // Entrada segura para mostrar/transferir (nome limpo, tipo conhecido).
+  function normalizeDirEntry(entry) {
+    if (!entry || !entry.name) return null;
+    var type = entry.type === 'dir' ? 'dir' : 'file';
+    var path = entry.path ? normalizeWindowsPath(entry.path) : null;
+    if (!path) return null;
+    return {
+      name: String(entry.name).slice(0, 255),
+      path: path,
+      type: type,
+      size: type === 'file' ? Math.max(0, Number(entry.size) || 0) : 0,
+      mtime: Number(entry.mtime) || 0
+    };
+  }
+
+
   return {
+    DIR_PAGE_SIZE: DIR_PAGE_SIZE,
+    DIR_PAGE_MAX: DIR_PAGE_MAX,
+    normalizeWindowsPath: normalizeWindowsPath,
+    isDriveRoot: isDriveRoot,
+    parentWindowsPath: parentWindowsPath,
+    joinWindowsPath: joinWindowsPath,
+    isPathInsideFolder: isPathInsideFolder,
+    validateListRequest: validateListRequest,
+    sortDirEntries: sortDirEntries,
+    paginateEntries: paginateEntries,
+    normalizeDirEntry: normalizeDirEntry,
     QUALITY_PROFILES: QUALITY_PROFILES,
     ADAPTIVE_LADDER: ADAPTIVE_LADDER,
     normalizeQuality: normalizeQuality,
