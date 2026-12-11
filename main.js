@@ -4,40 +4,115 @@
 // em arquivo local do usuário) e registro local de conexões.
 // Nenhuma senha é registrada em log.
 'use strict';
-const { app, BrowserWindow, ipcMain, desktopCapturer, screen, session, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, desktopCapturer, screen, session, Notification, dialog, safeStorage } = require('electron');
+const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
-const { defaultConfig, setUnattendedPassword, verifyUnattendedPassword, AttemptLimiter } = require('./src/auth');
+const { defaultConfig, setUnattendedPassword, hasUnattendedPassword, verifyUnattendedPassword, AttemptLimiter } = require('./src/auth');
+const vault = require('./src/vault');
 const lib = require('./src/lib');
 
 let mainWindow = null;
 let config = defaultConfig();
-const unattendedLimiter = new AttemptLimiter();
-const sessionLimiter = new AttemptLimiter();
+// Limitadores por código de quem pede (5 senhas erradas/15min) + teto
+// global mais alto contra força bruta trocando de código. Sucesso zera.
+const unattendedLimiter = new AttemptLimiter({ maxAttempts: 5 });
+const unattendedGlobalLimiter = new AttemptLimiter({ maxAttempts: 20 });
+const sessionLimiter = new AttemptLimiter({ maxAttempts: 5 });
+const sessionGlobalLimiter = new AttemptLimiter({ maxAttempts: 20 });
+// Resultado recente por pedido (attemptId): reenvio do mesmo handshake
+// não confere a senha nem conta tentativa de novo.
+const recentAttempts = new Map();
 
 function configPath() {
+  // Pasta de dados do usuário (userData): sobrevive a atualização e
+  // reinstalação por cima; não fica na pasta do programa.
   return path.join(app.getPath('userData'), 'config.json');
+}
+function vaultKeyPath() {
+  return path.join(app.getPath('userData'), 'vault.key');
+}
+
+let encryptionMethod = 'aes-256-gcm';
+function vaultKey() {
+  try {
+    const key = vault.keyFromStored(fs.readFileSync(vaultKeyPath(), 'utf8'));
+    if (key) return key;
+  } catch (_) { /* gera abaixo */ }
+  const key = vault.generateVaultKey();
+  fs.mkdirSync(path.dirname(vaultKeyPath()), { recursive: true });
+  fs.writeFileSync(vaultKeyPath(), key.toString('base64'), { mode: 0o600 });
+  return key;
+}
+
+function encryptConfig(value) {
+  // Windows: safeStorage (DPAPI da conta do usuário). Fallback AES-256-GCM.
+  try {
+    if (safeStorage && safeStorage.isEncryptionAvailable()) {
+      encryptionMethod = 'electron-safe-storage';
+      const encrypted = safeStorage.encryptString(JSON.stringify(value));
+      return vault.makeSafeStorageEnvelope(encrypted.toString('base64'));
+    }
+  } catch (_) { /* cai para o fallback */ }
+  encryptionMethod = 'aes-256-gcm';
+  return vault.encryptJsonAesGcm(value, vaultKey());
+}
+
+function decryptConfig(envelope) {
+  if (envelope.alg === 'electron-safe-storage') {
+    encryptionMethod = 'electron-safe-storage';
+    return JSON.parse(safeStorage.decryptString(Buffer.from(envelope.data, 'base64')));
+  }
+  encryptionMethod = 'aes-256-gcm';
+  return vault.decryptJsonAesGcm(envelope, vaultKey());
+}
+
+function normalizeConfigShape() {
+  if (!Array.isArray(config.connectionLog)) config.connectionLog = [];
+  if (!Array.isArray(config.transferLog)) config.transferLog = [];
+  if (!Array.isArray(config.favorites)) config.favorites = [];
+  config.favorites = config.favorites.map(f => lib.normalizeFavorite(f)).filter(Boolean);
+  if (!Array.isArray(config.recents)) config.recents = [];
 }
 
 function loadConfig() {
   try {
     const raw = fs.readFileSync(configPath(), 'utf8');
-    const parsed = JSON.parse(raw);
-    config = Object.assign(defaultConfig(), parsed);
-    if (!Array.isArray(config.connectionLog)) config.connectionLog = [];
+    const parsed = vault.parseStoredConfig(raw, decryptConfig);
+    config = Object.assign(defaultConfig(), parsed.config);
+    normalizeConfigShape();
+    if (parsed.migrated) saveConfig(); // texto puro antigo -> regrava criptografado
   } catch (_) {
     config = defaultConfig(); // desligado por padrão, sem senha de fábrica
+    normalizeConfigShape();
   }
   return config;
 }
 
 function saveConfig() {
   try {
+    normalizeConfigShape();
     fs.mkdirSync(path.dirname(configPath()), { recursive: true });
-    fs.writeFileSync(configPath(), JSON.stringify(config, null, 2), { mode: 0o600 });
+    const envelope = encryptConfig(config);
+    fs.writeFileSync(configPath(), JSON.stringify(envelope, null, 2), { mode: 0o600 });
   } catch (err) {
     console.error('Falha ao salvar configuração local:', err.message);
   }
+}
+
+function rememberAttempt(attemptId, result) {
+  if (!attemptId) return result;
+  recentAttempts.set(String(attemptId), { at: Date.now(), result });
+  for (const [id, entry] of recentAttempts) {
+    if (Date.now() - entry.at > 2 * 60 * 1000) recentAttempts.delete(id);
+  }
+  return result;
+}
+function cachedAttempt(attemptId) {
+  if (!attemptId) return null;
+  const entry = recentAttempts.get(String(attemptId));
+  if (!entry || Date.now() - entry.at > 2 * 60 * 1000) return null;
+  return Object.assign({}, entry.result, { duplicate: true });
 }
 
 function unattendedStatus() {
@@ -125,28 +200,117 @@ ipcMain.handle('unattended-set-enabled', (_event, enabled) => {
 // A senha digitada pelo parceiro chega somente pelo canal de dados
 // criptografado do WebRTC e é conferida aqui contra o hash scrypt.
 // Ela nunca é salva nem registrada em log.
-ipcMain.handle('unattended-verify', (_event, password) => {
-  const gate = unattendedLimiter.check();
-  if (!gate.allowed) return { ok: false, retryAfterMs: gate.retryAfterMs, reason: 'locked' };
+// Correção do "erro de muitas tentativas": conta 1 tentativa por pedido
+// (attemptId), por código de quem pede, com expiração e reset no sucesso;
+// recurso desligado/sem senha NÃO conta como tentativa errada.
+ipcMain.handle('unattended-verify', (_event, password, attemptId, remoteCode) => {
+  const cached = cachedAttempt(attemptId);
+  if (cached) return cached;
+  if (!config.unattendedEnabled || !hasUnattendedPassword(config)) {
+    return rememberAttempt(attemptId,
+      { ok: false, retryAfterMs: 0, reason: 'unattended-unavailable' });
+  }
+  const key = lib.normalizeCode(remoteCode) || 'global';
+  const gate = unattendedLimiter.check(key);
+  const globalGate = unattendedGlobalLimiter.check('global');
+  if (!gate.allowed || !globalGate.allowed) {
+    const locked = !gate.allowed ? gate : globalGate;
+    return rememberAttempt(attemptId, {
+      ok: false, reason: 'locked', retryAfterMs: locked.retryAfterMs,
+      failures: locked.failures, maxAttempts: locked.maxAttempts,
+      attemptsLeft: locked.attemptsLeft
+    });
+  }
   const ok = verifyUnattendedPassword(config, password);
   if (ok) {
-    unattendedLimiter.registerSuccess();
-    return { ok: true, retryAfterMs: 0 };
+    unattendedLimiter.registerSuccess(key);
+    unattendedGlobalLimiter.registerSuccess('global');
+    return rememberAttempt(attemptId, { ok: true, retryAfterMs: 0 });
   }
-  const failure = unattendedLimiter.registerFailure();
-  return { ok: false, retryAfterMs: failure.retryAfterMs, reason: 'wrong-password' };
+  const failure = unattendedLimiter.registerFailure(key, attemptId);
+  unattendedGlobalLimiter.registerFailure('global', attemptId);
+  return rememberAttempt(attemptId, {
+    ok: false, reason: failure.retryAfterMs > 0 ? 'locked' : 'wrong-password',
+    retryAfterMs: failure.retryAfterMs, failures: failure.failures,
+    maxAttempts: failure.maxAttempts, attemptsLeft: failure.attemptsLeft
+  });
 });
 
-// Limite de tentativas também para a senha de sessão (aceite manual).
-ipcMain.handle('session-attempt', (_event, success) => {
+// Limite de tentativas também para a senha de sessão (aceite manual),
+// com a mesma regra: 1 por pedido, por código, expira e zera no sucesso.
+ipcMain.handle('session-attempt', (_event, success, attemptId, remoteCode) => {
+  const key = lib.normalizeCode(remoteCode) || 'global';
   if (success) {
-    sessionLimiter.registerSuccess();
+    sessionLimiter.registerSuccess(key);
+    sessionGlobalLimiter.registerSuccess('global');
     return { ok: true, retryAfterMs: 0 };
   }
-  const gate = sessionLimiter.check();
-  if (!gate.allowed) return { ok: false, retryAfterMs: gate.retryAfterMs };
-  const failure = sessionLimiter.registerFailure();
-  return { ok: false, retryAfterMs: failure.retryAfterMs };
+  const gate = sessionLimiter.check(key);
+  const globalGate = sessionGlobalLimiter.check('global');
+  if (!gate.allowed || !globalGate.allowed) {
+    const locked = !gate.allowed ? gate : globalGate;
+    return {
+      ok: false, reason: 'locked', retryAfterMs: locked.retryAfterMs,
+      failures: locked.failures, maxAttempts: locked.maxAttempts,
+      attemptsLeft: locked.attemptsLeft
+    };
+  }
+  const failure = sessionLimiter.registerFailure(key, attemptId);
+  sessionGlobalLimiter.registerFailure('global', attemptId);
+  return {
+    ok: false, reason: failure.retryAfterMs > 0 ? 'locked' : 'wrong-password',
+    retryAfterMs: failure.retryAfterMs, failures: failure.failures,
+    maxAttempts: failure.maxAttempts, attemptsLeft: failure.attemptsLeft,
+    duplicate: failure.duplicate
+  };
+});
+
+// ---------------- Dados de conexão criptografados ----------------
+// Identidade (código/senha de sessão), configurações, favoritos (com
+// senha somente se o usuário marcou salvar) e recentes vivem aqui, no
+// processo principal, gravados criptografados. A interface recebe os
+// valores em memória para usar/conectar; nada vai para localStorage.
+function connectionState() {
+  return {
+    identity: config.identity || null,
+    settings: config.settings || null,
+    favorites: config.favorites || [],
+    recents: config.recents || [],
+    encryption: encryptionMethod
+  };
+}
+ipcMain.handle('vault-load', () => connectionState());
+ipcMain.handle('vault-save', (_event, partial) => {
+  if (partial && typeof partial === 'object') {
+    if (partial.identity && lib.isValidCode(partial.identity.code)) {
+      config.identity = {
+        code: lib.normalizeCode(partial.identity.code),
+        sessionPassword: String(partial.identity.sessionPassword || '')
+      };
+    }
+    if (partial.settings && typeof partial.settings === 'object') {
+      config.settings = {
+        quality: String(partial.settings.quality || 'auto'),
+        allowControl: !!partial.settings.allowControl,
+        allowFiles: !!partial.settings.allowFiles,
+        allowClipboard: !!partial.settings.allowClipboard,
+        downloadFolder: partial.settings.downloadFolder
+          ? String(partial.settings.downloadFolder).slice(0, 500) : null
+      };
+    }
+    if (Array.isArray(partial.favorites)) {
+      config.favorites = partial.favorites
+        .map(f => lib.normalizeFavorite(f)).filter(Boolean).slice(0, 24);
+    }
+    if (Array.isArray(partial.recents)) {
+      config.recents = partial.recents
+        .filter(r => r && lib.isValidCode(r.code))
+        .map(r => ({ code: lib.normalizeCode(r.code), at: String(r.at || '') }))
+        .slice(0, 8);
+    }
+  }
+  saveConfig();
+  return connectionState();
 });
 
 // ---------------- Registro local de conexões ----------------
@@ -160,6 +324,52 @@ ipcMain.handle('connection-log-add', (_event, entry) => {
   };
   config.connectionLog.push(safe);
   config.connectionLog = config.connectionLog.slice(-50);
+  saveConfig();
+  return safe;
+});
+
+// Pasta de destino das transferências recebidas (sem diálogo por arquivo:
+// a sessão já foi autorizada). Padrão: Downloads/Acesso Remoto ON.
+function defaultDownloadFolder() {
+  return path.join(app.getPath('downloads'), 'Acesso Remoto ON');
+}
+function downloadFolder() {
+  const configured = config.settings && config.settings.downloadFolder;
+  return configured ? String(configured) : defaultDownloadFolder();
+}
+ipcMain.handle('file-folder-info', () => ({
+  folder: downloadFolder(),
+  isDefault: !(config.settings && config.settings.downloadFolder)
+}));
+ipcMain.handle('file-folder-choose', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Pasta para salvar arquivos recebidos',
+    properties: ['openDirectory', 'createDirectory'],
+    defaultPath: downloadFolder()
+  });
+  if (result.canceled || !result.filePaths.length) return { canceled: true, folder: downloadFolder() };
+  config.settings = Object.assign({}, config.settings, { downloadFolder: result.filePaths[0] });
+  saveConfig();
+  return { canceled: false, folder: result.filePaths[0] };
+});
+ipcMain.handle('file-folder-reset', () => {
+  config.settings = Object.assign({}, config.settings, { downloadFolder: null });
+  saveConfig();
+  return { folder: defaultDownloadFolder() };
+});
+
+// Registro local das transferências (nome, tamanho, direção, código, hora).
+ipcMain.handle('transfer-log-list', () => (config.transferLog || []).slice(-50).reverse());
+ipcMain.handle('transfer-log-add', (_event, entry) => {
+  const safe = {
+    at: new Date().toISOString(),
+    name: lib.sanitizeFileName(entry && entry.name),
+    size: Math.max(0, Number(entry && entry.size) || 0),
+    direction: entry && entry.direction === 'recebido' ? 'recebido' : 'enviado',
+    remoteCode: lib.formatCode(entry && entry.remoteCode),
+    status: String((entry && entry.status) || 'concluído').slice(0, 40)
+  };
+  config.transferLog = (config.transferLog || []).concat([safe]).slice(-50);
   saveConfig();
   return safe;
 });
@@ -289,4 +499,107 @@ ipcMain.handle('restart-computer', async () => {
     });
   });
   return true;
+});
+
+
+// ---------------- Transferência de arquivos (até 1 GB, em fluxo) ----------------
+// O recebimento grava em disco pedaço a pedaço (fs.createWriteStream) num
+// arquivo ".parcial"; só vira o arquivo final após conferir tamanho e hash.
+// Nada do arquivo inteiro fica na memória. Cancelar/erro apaga o parcial.
+const receivingFiles = new Map(); // id -> {stream, partialPath, finalPath, expected, received, hash}
+const hashingFiles = new Map(); // id -> hash incremental do lado que envia
+
+function toBuffer(data) {
+  if (Buffer.isBuffer(data)) return data;
+  if (data instanceof ArrayBuffer) return Buffer.from(data);
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  throw new Error('Pedaço de arquivo em formato inválido.');
+}
+
+ipcMain.handle('file-receive-start', async (_event, info) => {
+  const name = lib.sanitizeFileName(info && info.name);
+  const size = Number(info && info.size);
+  if (!lib.isFileSizeAllowed(size)) {
+    throw new Error('Arquivo recusado: limite de 1 GB por arquivo.');
+  }
+  // Sem diálogo por arquivo: a sessão remota já foi autorizada. Grava
+  // direto na pasta de destino configurada, sem sobrescrever existente.
+  const folder = downloadFolder();
+  fs.mkdirSync(folder, { recursive: true });
+  const finalName = lib.uniqueFileName(name, (candidate) =>
+    fs.existsSync(path.join(folder, candidate)) ||
+    fs.existsSync(path.join(folder, candidate + '.parcial')));
+  const finalPath = path.join(folder, finalName);
+  const partialPath = finalPath + '.parcial';
+  const stream = fs.createWriteStream(partialPath, { flags: 'w' });
+  const entry = {
+    stream, partialPath, finalPath, expected: size, received: 0,
+    hash: crypto.createHash('sha256'), error: null
+  };
+  stream.on('error', (err) => { entry.error = err; });
+  receivingFiles.set(String(info.id), entry);
+  return { canceled: false, path: finalPath, name: finalName, folder };
+});
+
+ipcMain.handle('file-receive-chunk', async (_event, id, data) => {
+  const entry = receivingFiles.get(String(id));
+  if (!entry) throw new Error('Recebimento não iniciado ou já encerrado.');
+  if (entry.error) throw new Error('Erro ao gravar o arquivo: ' + entry.error.message);
+  const buffer = toBuffer(data);
+  entry.received += buffer.length;
+  if (entry.received > entry.expected) {
+    throw new Error('Arquivo recebido maior que o tamanho anunciado.');
+  }
+  entry.hash.update(buffer);
+  if (!entry.stream.write(buffer)) {
+    await new Promise((resolve) => entry.stream.once('drain', resolve));
+  }
+  return { received: entry.received };
+});
+
+ipcMain.handle('file-receive-finish', async (_event, id) => {
+  const entry = receivingFiles.get(String(id));
+  if (!entry) throw new Error('Recebimento não encontrado.');
+  receivingFiles.delete(String(id));
+  await new Promise((resolve, reject) => {
+    entry.stream.end((err) => (err || entry.error ? reject(err || entry.error) : resolve()));
+  }).catch(async (err) => {
+    await fs.promises.unlink(entry.partialPath).catch(() => {});
+    throw new Error('Erro ao finalizar o arquivo: ' + err.message);
+  });
+  if (entry.received !== entry.expected) {
+    await fs.promises.unlink(entry.partialPath).catch(() => {});
+    throw new Error('Arquivo incompleto: recebidos ' + entry.received +
+      ' de ' + entry.expected + ' bytes. O parcial foi apagado.');
+  }
+  const sha256 = entry.hash.digest('hex');
+  await fs.promises.rename(entry.partialPath, entry.finalPath);
+  return { path: entry.finalPath, size: entry.received, sha256 };
+});
+
+ipcMain.handle('file-receive-abort', async (_event, id) => {
+  const entry = receivingFiles.get(String(id));
+  if (!entry) return { aborted: false };
+  receivingFiles.delete(String(id));
+  entry.stream.destroy();
+  await fs.promises.unlink(entry.partialPath).catch(() => {});
+  return { aborted: true };
+});
+
+// Hash incremental do arquivo que está sendo enviado (conferência final).
+ipcMain.handle('file-hash-start', (_event, id) => {
+  hashingFiles.set(String(id), crypto.createHash('sha256'));
+  return true;
+});
+ipcMain.handle('file-hash-update', (_event, id, data) => {
+  const hash = hashingFiles.get(String(id));
+  if (!hash) throw new Error('Hash não iniciado.');
+  hash.update(toBuffer(data));
+  return true;
+});
+ipcMain.handle('file-hash-finish', (_event, id) => {
+  const hash = hashingFiles.get(String(id));
+  hashingFiles.delete(String(id));
+  if (!hash) throw new Error('Hash não encontrado.');
+  return { sha256: hash.digest('hex') };
 });
