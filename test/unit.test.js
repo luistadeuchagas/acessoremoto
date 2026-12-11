@@ -186,4 +186,80 @@ assert.strictEqual(
 assert.strictEqual(lib.uniqueFileName('sem-extensao', n => n === 'sem-extensao'), 'sem-extensao (1)');
 assert.strictEqual(lib.uniqueFileName('C:\\pasta\\a.txt', () => false), 'a.txt');
 
-console.log('Todos os testes unitários passaram.');
+// ---- Qualidade 480p/720p e controle de fluxo adaptativo ----
+assert.strictEqual(lib.normalizeQuality('480p'), '480p');
+assert.strictEqual(lib.normalizeQuality('720p'), '720p');
+assert.strictEqual(lib.normalizeQuality('auto'), 'auto');
+assert.strictEqual(lib.normalizeQuality('fast'), '480p'); // migração 1.3.0
+assert.strictEqual(lib.normalizeQuality('high'), '720p');
+assert.strictEqual(lib.normalizeQuality('balanced'), '720p');
+assert.strictEqual(lib.normalizeQuality('qualquer'), 'auto');
+assert.strictEqual(lib.QUALITY_PROFILES['480p'].width, 854);
+assert.strictEqual(lib.QUALITY_PROFILES['480p'].height, 480);
+assert.ok(lib.QUALITY_PROFILES['480p'].maxBitrate <= 1200000);
+assert.strictEqual(lib.QUALITY_PROFILES['720p'].width, 1280);
+assert.strictEqual(lib.QUALITY_PROFILES['720p'].height, 720);
+assert.ok(lib.QUALITY_PROFILES['720p'].maxBitrate <= 2500000);
+assert.strictEqual(lib.scaleResolutionDownBy(1920, 1080, lib.QUALITY_PROFILES['720p']), 1.5);
+assert.strictEqual(lib.scaleResolutionDownBy(1920, 1080, lib.QUALITY_PROFILES['480p']), 2.25);
+assert.strictEqual(lib.scaleResolutionDownBy(800, 600, lib.QUALITY_PROFILES['720p']), 1);
+
+// Automático começa em 720p e desce rápido na oscilação, sem travar
+let flow = lib.createAdaptiveState('auto');
+assert.strictEqual(lib.ADAPTIVE_LADDER[flow.level].label, '720p');
+let step = lib.adaptiveStep(flow, { lossRatio: 0.08, rttMs: 420 }, 10000);
+assert.strictEqual(step.changed, true);
+assert.strictEqual(step.profile.label, '720p'); // 720p leve antes de cair p/ 480p
+step = lib.adaptiveStep(flow, { lossRatio: 0.2, rttMs: 800 }, 12000);
+assert.strictEqual(step.profile.label, '480p'); // rede muito ruim: desce 2 degraus
+assert.strictEqual(step.profile.fps, 20);
+// Não desce de novo imediatamente (anti-oscilação) nem abaixo do piso
+step = lib.adaptiveStep(flow, { lossRatio: 0.3, rttMs: 900 }, 12500);
+assert.strictEqual(step.changed, false);
+assert.strictEqual(step.level, 0);
+// Recuperação gradual: rede boa precisa ser sustentada (histerese)
+for (let i = 0; i < 4; i++) {
+  step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 60, jitterMs: 5 }, 20000 + i * 1000);
+  assert.strictEqual(step.changed, false);
+}
+step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 60, jitterMs: 5 }, 25000);
+assert.strictEqual(step.changed, true);
+assert.strictEqual(step.level, 1); // sobe um degrau por vez
+// Uma amostra ruim no meio zera a sequência de recuperação
+flow = lib.createAdaptiveState('auto');
+lib.adaptiveStep(flow, { lossRatio: 0.2, rttMs: 800 }, 10000);
+for (let i = 0; i < 4; i++) {
+  lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 60, jitterMs: 5 }, 20000 + i * 1000);
+}
+lib.adaptiveStep(flow, { lossRatio: 0.04, rttMs: 300 }, 24000); // nem boa nem ruim
+step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 60, jitterMs: 5 }, 30000);
+assert.strictEqual(step.changed, false);
+// 480p fixo nunca passa do teto 480p; 720p fixo desce para 480p na crise
+flow = lib.createAdaptiveState('480p');
+assert.strictEqual(flow.level, 1);
+for (let i = 0; i < 10; i++) {
+  step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 40, jitterMs: 2 }, 10000 + i * 9000);
+  assert.ok(step.profile.height <= 480);
+}
+flow = lib.createAdaptiveState('720p');
+step = lib.adaptiveStep(flow, { availableBitrateBps: 500000, rttMs: 500 }, 10000);
+assert.ok(step.bitrate <= 600000); // bitrate acompanha a banda disponível
+assert.ok(step.bitrate >= 300000);
+
+// ---- Mouse rápido: coalescência e descarte de movimento velho ----
+const coalescer = lib.createMouseCoalescer();
+coalescer.offer(1, 0.1, 0.1);
+coalescer.offer(2, 0.2, 0.2);
+coalescer.offer(3, 0.3, 0.3);
+const taken = coalescer.take();
+assert.strictEqual(taken.seq, 3); // só a posição mais recente
+assert.strictEqual(coalescer.take(), null); // sem fila de eventos velhos
+assert.strictEqual(coalescer.offer(2, 0.9, 0.9), false); // velho não entra
+coalescer.offer(4, 0.4, 0.4);
+coalescer.barrier(5); // clique confiável invalida movimento anterior
+assert.strictEqual(coalescer.take(), null);
+assert.strictEqual(coalescer.acceptRemote(4), false); // atrasado pós-clique
+assert.strictEqual(coalescer.acceptRemote(6), true);
+assert.strictEqual(coalescer.acceptRemote(6), false); // duplicado
+
+console.log('Todos os testes passaram.');
