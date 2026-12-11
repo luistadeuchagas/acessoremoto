@@ -1,1 +1,69 @@
-{"author":"Luis","build":{"appId":"br.acessoremoto.on","asarUnpack":["node_modules/@nut-tree-fork/**"],"files":["main.js","preload.js","src/**/*","package.json"],"portable":{"artifactName":"Acesso-Remoto-ON-${version}-portable.exe"},"productName":"Acesso Remoto ON","win":{"icon":"build/icon.png","target":[{"arch":["x64"],"target":"portable"}]}},"dependencies":{"@nut-tree-fork/nut-js":"^4.2.0","peerjs":"^1.5.4"},"description":"Acesso Remoto ON — controle remoto entre dois computadores com código, senha e aceite visível","devDependencies":{"electron":"^33.2.1","electron-builder":"^25.1.8"},"license":"UNLICENSED","main":"main.js","name":"acesso-remoto-on","private":true,"scripts":{"dist":"electron-builder --win portable --x64","start":"electron .","test":"node test/unit.test.js"},"version":"1.0.0"}
+{
+  "author": "Luis",
+  "build": {
+    "appId": "br.acessoremoto.on",
+    "asarUnpack": [
+      "node_modules/@nut-tree-fork/**"
+    ],
+    "files": [
+      "main.js",
+      "preload.js",
+      "src/**/*",
+      "package.json"
+    ],
+    "productName": "Acesso Remoto ON",
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "nsis"
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "Acesso-Remoto-ON-Setup-${version}.exe",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "allowElevation": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Acesso Remoto ON",
+      "installerIcon": "build/icon.png",
+      "uninstallerIcon": "build/icon.png",
+      "installerHeader": "build/installerHeader.bmp",
+      "installerSidebar": "build/installerSidebar.bmp",
+      "uninstallerSidebar": "build/installerSidebar.bmp",
+      "installerLanguages": [
+        "pt_BR"
+      ],
+      "language": "1046",
+      "deleteAppDataOnUninstall": false
+    }
+  },
+  "dependencies": {
+    "@nut-tree-fork/nut-js": "^4.2.0",
+    "peerjs": "^1.5.4"
+  },
+  "description": "Acesso Remoto ON — controle remoto entre dois computadores com código, senha e aceite visível",
+  "devDependencies": {
+    "electron": "22.3.27",
+    "electron-builder": "^24.13.3"
+  },
+  "license": "UNLICENSED",
+  "main": "main.js",
+  "name": "acesso-remoto-on",
+  "private": true,
+  "scripts": {
+    "dist": "electron-builder --win nsis --x64",
+    "start": "electron .",
+    "test": "node test/unit.test.js"
+  },
+  "version": "1.3.0",
+  "engines": {
+    "node": ">=16"
+  }
+}
