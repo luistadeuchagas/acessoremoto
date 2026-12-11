@@ -86,6 +86,12 @@
         <label class="switch-row"><input id="perm-control" type="checkbox" checked /> <span>Permitir controle de mouse e teclado</span></label>
         <label class="switch-row"><input id="perm-files" type="checkbox" checked /> <span>Permitir transferência de arquivos</span></label>
         <label class="switch-row"><input id="perm-clipboard" type="checkbox" checked /> <span>Sincronizar área de transferência (texto)</span></label>
+        <label class="switch-row"><input id="perm-end-both" type="checkbox" checked /> <span>Encerrar também no PC controlado quando quem conectou encerrar</span></label>
+        <p class="hint">Ligado (padrão): ao clicar em Desconectar, a sessão fecha por completo
+        nos dois computadores — para de compartilhar a tela, cancela transferências em
+        andamento e os dois voltam ao início, prontos para nova conexão. Vale também no
+        sentido contrário. Desligado: o Desconectar fecha só neste PC, sem o aviso de
+        encerramento sincronizado ao parceiro.</p>
         <label class="field-label">Pasta onde os arquivos recebidos são salvos</label>
         <p class="hint" id="download-folder">Downloads/Acesso Remoto ON (padrão)</p>
         <div class="code-row">
