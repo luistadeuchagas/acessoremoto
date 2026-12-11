@@ -27,7 +27,7 @@ const FILE_BUFFER_LIMIT = 8 * 1024 * 1024; // teto do buffer do canal de dados
 // Windows, fallback AES-256-GCM). Nada sensível fica em localStorage:
 // valores antigos de lá são migrados uma vez e apagados.
 let identity = { code: lib.generateCode(), sessionPassword: lib.generateSessionPassword() };
-let settings = { quality: 'auto', allowControl: true, allowFiles: true, allowClipboard: true, downloadFolder: null };
+let settings = { quality: 'auto', allowControl: true, allowFiles: true, allowClipboard: true, endBothSides: true, downloadFolder: null };
 let favorites = [];
 let recents = [];
 let encryptionMethod = '';
@@ -64,6 +64,7 @@ async function loadConnectionState() {
       }
       settings = Object.assign(settings, source.settings || {});
       settings.quality = lib.normalizeQuality(settings.quality);
+      settings.endBothSides = lib.normalizeEndBothSides(settings.endBothSides);
       favorites = (source.favorites || []).map(f => lib.normalizeFavorite(f)).filter(Boolean);
       recents = (source.recents || []).filter(r => r && lib.isValidCode(r.code));
       persistConnectionState(); // grava (ou regrava migrado) criptografado
@@ -73,6 +74,7 @@ async function loadConnectionState() {
   } else if (legacy.identity) {
     identity = legacy.identity;
     settings = Object.assign(settings, legacy.settings || {});
+    settings.endBothSides = lib.normalizeEndBothSides(settings.endBothSides);
     favorites = (legacy.favorites || []).map(f => lib.normalizeFavorite(f)).filter(Boolean);
     recents = legacy.recents || [];
   }
@@ -111,7 +113,10 @@ const state = {
   adaptive: null, // estado do controle de fluxo (host)
   flowTimer: null,
   lastFlowStats: null,
-  appliedFlowKey: ''
+  appliedFlowKey: '',
+  endCoordinator: lib.createSessionEndCoordinator(),
+  endAckResolve: null,
+  endAckTimer: null
 };
 
 function toast(message) {
@@ -178,6 +183,7 @@ function startPeer() {
     setPill('Reconectando…', 'wait');
     setTimeout(() => { try { peer.reconnect(); } catch (_) {} }, 2000);
   });
+  peer.on('close', () => { if (state.role) cleanupSession('peer-drop'); });
   peer.on('connection', (conn) => handleIncomingConnection(conn));
   peer.on('call', (call) => handleIncomingCall(call));
 }
@@ -341,7 +347,8 @@ async function acceptSession(conn, remoteCode, mode) {
     permissions: {
       control: settings.allowControl,
       files: settings.allowFiles,
-      clipboard: settings.allowClipboard
+      clipboard: settings.allowClipboard,
+      endBothSides: settings.endBothSides
     }
   });
 
@@ -622,7 +629,7 @@ function handleIncomingCall(call) {
     $('video-placeholder').classList.add('hidden');
     startStats();
   });
-  call.on('close', () => endSession(true));
+  call.on('close', () => { if (state.role) cleanupSession('peer-drop'); });
 }
 
 // ---------- Canal de dados: controle, chat, arquivos, clipboard ----------
@@ -630,16 +637,27 @@ function wireDataConnection(conn, alreadyWired) {
   if (conn._wired) return;
   conn._wired = true;
   conn.on('data', (msg) => handleDataMessage(msg));
-  conn.on('close', () => endSession(true));
-  conn.on('error', () => endSession(true));
+  conn.on('close', () => { if (state.role) cleanupSession('peer-drop'); });
+  conn.on('error', () => { if (state.role) cleanupSession('peer-drop'); });
 }
 
 async function handleDataMessage(msg) {
   if (!msg || typeof msg.type !== 'string') return;
 
-  if (msg.type === 'disconnect') {
-    toast('O parceiro encerrou a sessão.');
-    endSession(false);
+  if (lib.isSessionEndAck(msg)) {
+    if (state.endCoordinator.acceptAck(msg) && state.endAckResolve) {
+      const resolve = state.endAckResolve;
+      state.endAckResolve = null;
+      clearTimeout(state.endAckTimer);
+      resolve(true);
+    }
+    return;
+  }
+  if (lib.isSessionEndMessage(msg)) {
+    // Confirma antes de limpar: quem clicou sabe que chegou aqui.
+    if (msg.endId) sendData({ type: 'session-end-ack', endId: msg.endId });
+    toast('O parceiro encerrou a conexão. Sessão encerrada também neste PC.');
+    cleanupSession('remote', msg.endId);
     return;
   }
   if (msg.type === 'chat') {
@@ -647,7 +665,7 @@ async function handleDataMessage(msg) {
     return;
   }
   if (msg.type === 'permissions') {
-    state.remotePermissions = { control: msg.control, files: msg.files, clipboard: msg.clipboard };
+    state.remotePermissions = { control: msg.control, files: msg.files, clipboard: msg.clipboard, endBothSides: msg.endBothSides };
     refreshRemotePanelAfterPermissions();
     toast('Permissões atualizadas pelo parceiro: controle ' +
       (msg.control ? 'permitido' : 'bloqueado') + ', arquivos ' +
@@ -774,13 +792,71 @@ function showSessionUi(role) {
   initFilePanelsForSession();
 }
 
-function endSession(notifyPeer) {
+// Encerramento sincronizado: quem clica em Desconectar avisa o parceiro
+// pelo canal confiável e espera a confirmação (timeout curto) antes de
+// fechar os canais — assim o PC controlado encerra por completo na hora,
+// sem sessão fantasma. Vale nos dois sentidos. Com a opção desligada,
+// fecha só neste PC, sem o aviso sincronizado.
+async function requestEndSession() {
+  if (!state.role) { cleanupSession('local'); return; }
+  const plan = lib.planSessionEnd({
+    source: 'local', endBothSides: settings.endBothSides
+  });
+  const endId = lib.randomNonce();
+  if (!state.endCoordinator.beginLocal(endId)) return; // clique repetido
+  if (plan.notifyPeer && state.dataConn && state.dataConn.open) {
+    const acked = await new Promise((resolve) => {
+      state.endAckResolve = resolve;
+      state.endAckTimer = setTimeout(() => {
+        state.endAckResolve = null;
+        resolve(false); // sem confirmação: encerra mesmo assim
+      }, 1200);
+      sendData({
+        type: 'session-end', endId,
+        fromRole: state.role, reason: 'user-disconnect'
+      });
+    });
+    if (!acked) {
+      activity('O parceiro não confirmou o encerramento a tempo; encerrando neste PC.');
+    }
+  }
+  cleanupSession('local', endId, true);
+}
+
+// Limpeza completa e idempotente, igual nos dois lados e na queda do
+// parceiro: para a tela, fecha canais/mouse, cancela transferências
+// (apagando .parcial), some faixa/avisos e volta ao início.
+function cleanupSession(source, endId, alreadyBegun) {
+  const hadSession = !!state.role;
+  // Canal fechando durante o encerramento que eu iniciei: quem clicou
+  // termina a limpeza (com o log certo), sem encerrar duas vezes.
+  if (hadSession && !alreadyBegun && source === 'peer-drop' &&
+      state.endCoordinator.phase() === 'ending') return;
+  if (hadSession && !alreadyBegun) {
+    const began = source === 'remote'
+      ? state.endCoordinator.beginRemote(endId)
+      : state.endCoordinator.beginLocal(endId);
+    if (!began && state.endCoordinator.phase() === 'ended') return;
+  }
+  if (!state.endCoordinator.finish() && !hadSession) {
+    // Sem sessão (ex.: conexão recusada): só garante o estado inicial.
+    state.endCoordinator.reset();
+  }
+  const plan = lib.planSessionEnd({
+    source: source || 'local', endBothSides: settings.endBothSides
+  });
+  clearTimeout(state.endAckTimer);
+  state.endAckResolve = null;
   abortAllTransfers('Sessão encerrada');
   resetRemotePanel();
   hideFileBrowseStrip();
-  if (notifyPeer) sendData({ type: 'disconnect' });
   clearInterval(state.statsTimer);
   clearInterval(state.flowTimer);
+  clearInterval(state.consentTimer);
+  state.pendingConsent = null;
+  $('consent-modal').classList.add('hidden');
+  hostPendingMove = null;
+  hostInputQueue.length = 0;
   if (state.mouseConn) { try { state.mouseConn.close(); } catch (_) {} }
   state.mouseConn = null;
   state.adaptive = null;
@@ -797,7 +873,7 @@ function endSession(notifyPeer) {
   $('no-session').classList.remove('hidden');
   $('tab-tela-badge').classList.add('hidden');
   $('session-banner').classList.add('hidden');
-  if (state.role) activity('Sessão encerrada.');
+  if (hadSession) activity(plan.logMessage);
   state.role = null;
   state.dataConn = null;
   state.mediaConn = null;
@@ -805,8 +881,15 @@ function endSession(notifyPeer) {
   state.remoteCode = null;
   state.mode = null;
   state.remotePermissions = null;
+  state.connecting = false;
+  $('connect-btn').disabled = false;
+  switchTab('inicio');
   setPill(state.peerReady ? 'Pronto para receber e conectar' : 'Inicializando…', state.peerReady ? 'on' : 'wait');
+  state.endCoordinator.reset(); // pronto para a próxima sessão
 }
+
+// Compatibilidade: chamadas antigas de limpeza sem sessão ativa.
+function endSession() { cleanupSession('local'); }
 
 // ---------- Entrada do visualizador (mouse/teclado) ----------
 // Mouse rápido: movimentos coalescidos por frame de animação (só a
@@ -2074,7 +2157,7 @@ function wireFileManager() {
   wireSide('remote');
   $('fm-send').onclick = () => sendSelectedLocalFiles();
   $('fm-receive').onclick = () => receiveSelectedRemoteFiles();
-  $('file-browse-disconnect').onclick = () => endSession(true);
+  $('file-browse-disconnect').onclick = () => requestEndSession();
   renderFmPanel('local');
   renderFmPanel('remote');
   if (api && api.fsPlaces) {
@@ -2291,7 +2374,8 @@ function sendPermissions() {
     type: 'permissions',
     control: settings.allowControl,
     files: settings.allowFiles,
-    clipboard: settings.allowClipboard
+    clipboard: settings.allowClipboard,
+    endBothSides: settings.endBothSides
   });
 }
 
@@ -2310,6 +2394,7 @@ function initUi() {
   $('perm-control').checked = settings.allowControl;
   $('perm-files').checked = settings.allowFiles;
   $('perm-clipboard').checked = settings.allowClipboard;
+  $('perm-end-both').checked = settings.endBothSides;
 
   $('copy-code').onclick = () => copyText(lib.formatCode(identity.code), 'Código');
   $('copy-session-password').onclick = () => copyText(identity.sessionPassword, 'Senha de sessão');
@@ -2349,6 +2434,7 @@ function initUi() {
     settings.allowControl = $('perm-control').checked;
     settings.allowFiles = $('perm-files').checked;
     settings.allowClipboard = $('perm-clipboard').checked;
+    settings.endBothSides = lib.normalizeEndBothSides($('perm-end-both').checked);
     settings.quality = lib.normalizeQuality($('quality-select').value);
     $('quality-select').value = settings.quality;
     $('session-quality').value = settings.quality;
@@ -2359,7 +2445,7 @@ function initUi() {
       applySenderQuality(state.mediaConn);
     }
   };
-  ['perm-control', 'perm-files', 'perm-clipboard', 'quality-select']
+  ['perm-control', 'perm-files', 'perm-clipboard', 'perm-end-both', 'quality-select']
     .forEach(id => { $(id).onchange = saveSettings; });
 
   $('connect-btn').onclick = () => connectToPartner();
@@ -2416,8 +2502,8 @@ function initUi() {
 
   $('consent-accept').onclick = () => resolveConsent(true);
   $('consent-reject').onclick = () => resolveConsent(false, 'declined');
-  $('disconnect-btn').onclick = () => endSession(true);
-  $('banner-disconnect').onclick = () => endSession(true);
+  $('disconnect-btn').onclick = () => requestEndSession();
+  $('banner-disconnect').onclick = () => requestEndSession();
 
   $('fullscreen-btn').onclick = () => {
     const wrap = $('video-wrap');
@@ -2565,6 +2651,14 @@ function initUi() {
   refreshDownloadFolder();
   refreshTransferLog();
 }
+
+window.addEventListener('beforeunload', () => {
+  // Fechar o programa também encerra no outro PC (melhor esforço: o
+  // fechamento dos canais faz o parceiro limpar do mesmo jeito).
+  if (state.role && settings.endBothSides) {
+    sendData({ type: 'session-end', endId: lib.randomNonce(), fromRole: state.role, reason: 'app-closed' });
+  }
+});
 
 document.addEventListener('DOMContentLoaded', async () => {
   await loadConnectionState(); // código/favoritos criptografados antes de conectar
