@@ -32,6 +32,11 @@
     <button class="tab" type="button" role="tab" data-tab="arquivos">Transferência de arquivos <span id="tab-arquivos-badge" class="tab-badge hidden">●</span></button>
   </nav>
 
+  <div id="file-browse-strip" class="transfer-strip hidden" role="status">
+    <span id="file-browse-text"></span>
+    <button id="file-browse-disconnect" class="btn btn-danger btn-small" type="button">Desconectar</button>
+  </div>
+
   <div id="transfer-strip" class="transfer-strip hidden" role="status">
     <span id="transfer-strip-text"></span>
     <button id="transfer-strip-cancel" class="btn btn-danger btn-small" type="button">Cancelar transferência</button>
@@ -221,21 +226,81 @@
     </div>
   </div>
 
-  <!-- Transferência de arquivos: aba separada, até 1 GB por arquivo -->
+  <!-- Transferência de arquivos: gerenciador de dois painéis -->
   <div id="tab-arquivos" class="tab-panel hidden">
     <section class="card files-card">
-      <h2>Transferência de arquivos</h2>
-      <p class="hint">Envie e receba arquivos de <strong>até 1 GB por arquivo</strong> durante a sessão.
-      Como a sessão remota já foi autorizada, a transferência roda <strong>em segundo plano, sem
-      pedir autorização por arquivo</strong> e sem bloquear a aba Tela remota nem o controle —
-      é só selecionar/arrastar que já envia. Quem recebe grava direto na pasta de destino
-      configurada (padrão: Downloads/Acesso Remoto ON), sem sobrescrever arquivo existente.
-      Progresso, velocidade, tempo restante e pausar/cancelar ficam aqui, no selo da aba e na
-      faixa de atividade. Só transfere com sessão ativa e a permissão de arquivos do host ligada.</p>
-      <div id="drop-zone" class="drop-zone">Arraste arquivos para cá ou selecione abaixo</div>
+      <h2>Arquivos — meu computador ⇄ computador remoto</h2>
+      <p class="hint">Veja as pastas dos <strong>dois computadores</strong> e envie/receba nos dois
+      sentidos, até <strong>1 GB por arquivo</strong>. Selecione no painel da esquerda e clique
+      <strong>Enviar →</strong> para a pasta aberta no remoto; selecione no painel da direita e clique
+      <strong>← Receber</strong> para a pasta aberta neste PC. Como a sessão já foi autorizada, roda
+      <strong>em segundo plano, sem confirmação por arquivo</strong>, sem bloquear a tela remota e
+      sem sobrescrever arquivo existente. Só navega/transfere com sessão ativa e a permissão de
+      arquivos ligada; aqui é só ver, enviar e receber — nada de apagar, renomear ou executar.</p>
+
+      <div class="fm-toolbar">
+        <label class="toolbar-label">Destino dos arquivos
+          <select id="fm-dest-mode" class="input input-small">
+            <option value="open">Pasta aberta no painel de destino</option>
+            <option value="default">Pasta padrão (Downloads/Acesso Remoto ON)</option>
+          </select>
+        </label>
+        <span id="fm-status" class="hint-inline" role="status"></span>
+      </div>
+
+      <div class="fm-panels">
+        <div class="fm-panel" id="fm-local-panel">
+          <h3>💻 Meu computador</h3>
+          <div class="fm-nav">
+            <button id="fm-local-back" class="btn btn-ghost btn-small" type="button" title="Voltar">←</button>
+            <button id="fm-local-up" class="btn btn-ghost btn-small" type="button" title="Subir um nível">↑</button>
+            <button id="fm-local-drives" class="btn btn-ghost btn-small" type="button">Unidades</button>
+            <button id="fm-local-home" class="btn btn-ghost btn-small" type="button">Início</button>
+            <button id="fm-local-refresh" class="btn btn-ghost btn-small" type="button" title="Atualizar">⟳</button>
+          </div>
+          <div class="fm-path-row">
+            <input id="fm-local-path" class="input fm-path" autocomplete="off"
+              placeholder="Unidades" aria-label="Caminho neste computador" />
+            <button id="fm-local-go" class="btn btn-ghost btn-small" type="button">Ir</button>
+          </div>
+          <div class="fm-list-head"><span>Nome</span><span>Tamanho</span><span>Data</span></div>
+          <ul id="fm-local-list" class="fm-list" aria-label="Pastas e arquivos deste computador"></ul>
+          <p id="fm-local-info" class="hint fm-info"></p>
+          <button id="fm-local-more" class="btn btn-ghost btn-small hidden" type="button">Mostrar mais</button>
+        </div>
+
+        <div class="fm-actions">
+          <button id="fm-send" class="btn btn-primary" type="button">Enviar →</button>
+          <button id="fm-receive" class="btn btn-primary" type="button">← Receber</button>
+          <p class="hint">Clique para selecionar (Ctrl = vários). Clique duplo numa pasta abre;
+          num arquivo, envia/recebe.</p>
+        </div>
+
+        <div class="fm-panel" id="fm-remote-panel">
+          <h3>🖥️ Computador remoto</h3>
+          <div class="fm-nav">
+            <button id="fm-remote-back" class="btn btn-ghost btn-small" type="button" title="Voltar">←</button>
+            <button id="fm-remote-up" class="btn btn-ghost btn-small" type="button" title="Subir um nível">↑</button>
+            <button id="fm-remote-drives" class="btn btn-ghost btn-small" type="button">Unidades</button>
+            <button id="fm-remote-home" class="btn btn-ghost btn-small" type="button">Início</button>
+            <button id="fm-remote-refresh" class="btn btn-ghost btn-small" type="button" title="Atualizar">⟳</button>
+          </div>
+          <div class="fm-path-row">
+            <input id="fm-remote-path" class="input fm-path" autocomplete="off"
+              placeholder="Conecte-se para ver as pastas do outro PC" aria-label="Caminho no computador remoto" />
+            <button id="fm-remote-go" class="btn btn-ghost btn-small" type="button">Ir</button>
+          </div>
+          <div class="fm-list-head"><span>Nome</span><span>Tamanho</span><span>Data</span></div>
+          <ul id="fm-remote-list" class="fm-list" aria-label="Pastas e arquivos do computador remoto"></ul>
+          <p id="fm-remote-info" class="hint fm-info">Sem sessão: conecte-se na aba Início para ver as pastas do outro computador.</p>
+          <button id="fm-remote-more" class="btn btn-ghost btn-small hidden" type="button">Mostrar mais</button>
+        </div>
+      </div>
+
+      <div id="drop-zone" class="drop-zone">Ou arraste arquivos para cá para enviar ao computador remoto</div>
       <div class="file-panels">
         <div>
-          <h3>Enviar deste computador</h3>
+          <h3>Enviando deste computador</h3>
           <input id="file-input" type="file" multiple />
           <ul id="file-queue" class="file-list"></ul>
           <button id="send-files" class="btn btn-primary" type="button">Enviar selecionados</button>
@@ -243,7 +308,8 @@
         <div>
           <h3>Recebidos do parceiro</h3>
           <ul id="file-received" class="file-list"></ul>
-          <p class="hint">Os arquivos recebidos são salvos automaticamente na pasta de destino, com indicador visível e botão cancelar enquanto transferem.</p>
+          <p class="hint">Progresso, velocidade, tempo restante e pausar/cancelar ficam aqui,
+          no selo da aba e na faixa de atividade — nos dois lados.</p>
         </div>
       </div>
       <div class="settings-box">
