@@ -521,8 +521,81 @@
     };
   }
 
+  // ---- Encerramento sincronizado nos dois PCs ----
+  // Ligado por padrão: só fica desligado se o usuário desmarcar (false).
+  function normalizeEndBothSides(value) { return value !== false; }
+
+  // Plano puro do encerramento. source: 'local' (clique aqui),
+  // 'remote' (mensagem explícita do parceiro) ou 'peer-drop'
+  // (queda/fechamento do outro lado). Idempotente via coordenador abaixo.
+  function planSessionEnd(options) {
+    var opts = options || {};
+    var source = ['local', 'remote', 'peer-drop'].indexOf(opts.source) >= 0
+      ? opts.source : 'local';
+    var endBoth = normalizeEndBothSides(opts.endBothSides);
+    return {
+      source: source,
+      endBothSides: endBoth,
+      // Só o clique local avisa o parceiro, e só com a opção ligada.
+      notifyPeer: source === 'local' && endBoth,
+      awaitAck: source === 'local' && endBoth,
+      // Quem recebe o aviso confirma antes de limpar, para o outro lado
+      // saber que o encerramento chegou (timeout curto cobre a falha).
+      sendAck: source === 'remote',
+      cleanupLocal: true,
+      cancelTransfers: true,
+      returnHome: true,
+      logMessage: source === 'remote'
+        ? 'O parceiro encerrou a conexão. Sessão encerrada também neste PC.'
+        : source === 'peer-drop'
+          ? 'A conexão com o parceiro caiu ou o programa dele foi fechado. Sessão encerrada neste PC.'
+          : endBoth
+            ? 'Você encerrou a conexão. Sessão encerrada também no outro PC.'
+            : 'Você encerrou a conexão neste PC.'
+    };
+  }
+
+  function isSessionEndMessage(msg) {
+    return !!msg && (msg.type === 'session-end' || msg.type === 'disconnect');
+  }
+  function isSessionEndAck(msg, endId) {
+    return !!msg && msg.type === 'session-end-ack' &&
+      (!endId || String(msg.endId || '') === String(endId));
+  }
+
+  // Máquina de estados: uma sessão só encerra uma vez, mesmo com
+  // clique repetido, ack atrasado e fechamento dos canais ao mesmo tempo.
+  function createSessionEndCoordinator() {
+    var phase = 'active'; // active | ending | ended
+    var endId = null;
+    return {
+      beginLocal: function (id) {
+        if (phase !== 'active') return false;
+        phase = 'ending'; endId = id || null; return true;
+      },
+      beginRemote: function (id) {
+        if (phase !== 'active') return false;
+        phase = 'ending'; endId = id || null; return true;
+      },
+      acceptAck: function (msg) {
+        return phase === 'ending' && isSessionEndAck(msg, endId);
+      },
+      finish: function () {
+        if (phase === 'ended') return false;
+        phase = 'ended'; return true;
+      },
+      reset: function () { phase = 'active'; endId = null; },
+      phase: function () { return phase; },
+      endId: function () { return endId; }
+    };
+  }
 
   return {
+    normalizeEndBothSides: normalizeEndBothSides,
+    planSessionEnd: planSessionEnd,
+    isSessionEndMessage: isSessionEndMessage,
+    isSessionEndAck: isSessionEndAck,
+    createSessionEndCoordinator: createSessionEndCoordinator,
     DIR_PAGE_SIZE: DIR_PAGE_SIZE,
     DIR_PAGE_MAX: DIR_PAGE_MAX,
     normalizeWindowsPath: normalizeWindowsPath,
