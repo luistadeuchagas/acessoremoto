@@ -12,12 +12,10 @@ const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' }
 ];
-const QUALITY = {
-  auto: { width: 1920, height: 1080, fps: 30, bitrate: 4000000 },
-  high: { width: 1920, height: 1080, fps: 30, bitrate: 6000000 },
-  balanced: { width: 1280, height: 720, fps: 30, bitrate: 3000000 },
-  fast: { width: 1280, height: 720, fps: 15, bitrate: 1500000 }
-};
+// Qualidades: Automático adaptativo, 480p e 720p (tetos em lib.js).
+// A captura é feita no máximo em 720p30 — teto maior só gastaria CPU e
+// banda sem melhorar a fluidez; o controle de fluxo reduz daí para baixo.
+const CAPTURE_MAX = { width: 1280, height: 720, fps: 30 };
 const MAX_FILE_BYTES = lib.MAX_FILE_BYTES; // 1 GB por arquivo
 const FILE_CHUNK_BYTES = lib.FILE_CHUNK_BYTES; // 64 KB por pedaço
 const FILE_WINDOW_BYTES = 16 * 1024 * 1024; // janela de fluxo (backpressure)
@@ -65,6 +63,7 @@ async function loadConnectionState() {
         };
       }
       settings = Object.assign(settings, source.settings || {});
+      settings.quality = lib.normalizeQuality(settings.quality);
       favorites = (source.favorites || []).map(f => lib.normalizeFavorite(f)).filter(Boolean);
       recents = (source.recents || []).filter(r => r && lib.isValidCode(r.code));
       persistConnectionState(); // grava (ou regrava migrado) criptografado
@@ -107,7 +106,12 @@ const state = {
   connecting: false,
   editingFavoriteId: null,
   pendingFavorite: null,
-  remotePermissions: null
+  remotePermissions: null,
+  mouseConn: null, // canal sem ordem só para movimentos do mouse
+  adaptive: null, // estado do controle de fluxo (host)
+  flowTimer: null,
+  lastFlowStats: null,
+  appliedFlowKey: ''
 };
 
 function toast(message) {
@@ -180,6 +184,17 @@ function startPeer() {
 
 // ---------- Host: pedido de acesso ----------
 function handleIncomingConnection(conn) {
+  // Canal rápido de movimentos: só de quem já está na sessão autorizada.
+  if (conn.metadata && conn.metadata.kind === 'mouse-move') {
+    if (state.role === 'host' && state.dataConn && conn.peer === state.dataConn.peer) {
+      state.mouseConn = conn;
+      conn.on('data', (msg) => handleMouseMoveMessage(msg));
+      conn.on('close', () => { if (state.mouseConn === conn) state.mouseConn = null; });
+    } else {
+      conn.on('open', () => conn.close());
+    }
+    return;
+  }
   if (state.role) {
     conn.on('open', () => {
       conn.send({ type: 'rejected', reason: 'busy' });
@@ -285,16 +300,15 @@ async function resolveConsent(accepted, reason) {
 async function captureMonitor(index) {
   const monitor = state.monitors[index] || state.monitors[0];
   if (!monitor) throw new Error('Nenhum monitor encontrado para compartilhar.');
-  const quality = QUALITY[settings.quality] || QUALITY.auto;
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: false,
     video: {
       mandatory: {
         chromeMediaSource: 'desktop',
         chromeMediaSourceId: monitor.sourceId,
-        maxWidth: quality.width,
-        maxHeight: quality.height,
-        maxFrameRate: quality.fps
+        maxWidth: CAPTURE_MAX.width,
+        maxHeight: CAPTURE_MAX.height,
+        maxFrameRate: CAPTURE_MAX.fps
       }
     }
   });
@@ -335,7 +349,10 @@ async function acceptSession(conn, remoteCode, mode) {
     metadata: { fromCode: identity.code }
   });
   state.mediaConn = call;
+  preferEfficientCodecs(call);
+  resetAdaptiveFlow();
   applySenderQuality(call);
+  startAdaptiveFlow();
 
   showSessionUi('host');
   if (api) {
@@ -348,19 +365,146 @@ async function acceptSession(conn, remoteCode, mode) {
   toast('Sessão remota ativa com ' + lib.formatCode(remoteCode) + '.');
 }
 
-function applySenderQuality(call) {
-  const quality = QUALITY[settings.quality] || QUALITY.auto;
-  const pc = call && call.peerConnection;
+// Codec eficiente primeiro (VP9, depois H264, depois VP8), só entre os
+// que o Electron 22 realmente oferece — sem forçar codec inexistente.
+function preferEfficientCodecs(call) {
+  try {
+    const pc = call && call.peerConnection;
+    if (!pc || !window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return;
+    const caps = RTCRtpReceiver.getCapabilities('video');
+    if (!caps || !caps.codecs) return;
+    const rank = (codec) => {
+      const mime = String(codec.mimeType || '').toLowerCase();
+      if (mime === 'video/vp9') return 0;
+      if (mime === 'video/h264') return 1;
+      if (mime === 'video/vp8') return 2;
+      return 3;
+    };
+    const ordered = caps.codecs.slice().sort((a, b) => rank(a) - rank(b));
+    pc.getTransceivers().forEach(transceiver => {
+      if (transceiver.sender && transceiver.sender.track &&
+          transceiver.sender.track.kind === 'video' &&
+          transceiver.setCodecPreferences) {
+        try { transceiver.setCodecPreferences(ordered); } catch (_) {}
+      }
+    });
+  } catch (_) { /* negociação padrão continua valendo */ }
+}
+
+function resetAdaptiveFlow() {
+  state.adaptive = lib.createAdaptiveState(settings.quality);
+  state.lastFlowStats = null;
+  state.appliedFlowKey = '';
+}
+
+// Aplica o degrau atual da escada adaptativa no sender de vídeo.
+function applySenderQuality(call, decision) {
+  const pc = (call || state.mediaConn) && (call || state.mediaConn).peerConnection;
   if (!pc) return;
+  if (!state.adaptive) resetAdaptiveFlow();
+  const profile = decision ? decision.profile
+    : lib.ADAPTIVE_LADDER[state.adaptive.level];
+  const bitrate = decision ? decision.bitrate : profile.maxBitrate;
+  const track = state.localStream && state.localStream.getVideoTracks()[0];
+  const trackSettings = track && track.getSettings ? track.getSettings() : {};
+  const scale = lib.scaleResolutionDownBy(
+    trackSettings.width || CAPTURE_MAX.width,
+    trackSettings.height || CAPTURE_MAX.height, profile);
+  const key = [profile.label, profile.fps, bitrate, scale].join('|');
+  if (key === state.appliedFlowKey) return;
+  state.appliedFlowKey = key;
   pc.getSenders().forEach(sender => {
-    if (sender.track && sender.track.kind === 'video') {
-      const params = sender.getParameters();
-      params.encodings = params.encodings && params.encodings.length ? params.encodings : [{}];
-      params.encodings[0].maxBitrate = quality.bitrate;
-      params.encodings[0].maxFramerate = quality.fps;
-      sender.setParameters(params).catch(() => {});
-    }
+    if (!sender.track || sender.track.kind !== 'video') return;
+    // Fluidez primeiro: em aperto, cai resolução/bitrate, não o fps.
+    try { sender.degradationPreference = 'maintain-framerate'; } catch (_) {}
+    const params = sender.getParameters();
+    params.encodings = params.encodings && params.encodings.length ? params.encodings : [{}];
+    params.encodings[0].maxBitrate = bitrate;
+    params.encodings[0].maxFramerate = profile.fps;
+    params.encodings[0].scaleResolutionDownBy = scale;
+    try { params.encodings[0].networkPriority = 'high'; } catch (_) {}
+    try { params.encodings[0].priority = 'high'; } catch (_) {}
+    sender.setParameters(params).catch(() => {});
   });
+}
+
+// Controle de fluxo: lê getStats a cada segundo e ajusta a escada
+// adaptativa (desce rápido na oscilação, sobe devagar com histerese).
+function startAdaptiveFlow() {
+  clearInterval(state.flowTimer);
+  state.flowTimer = setInterval(async () => {
+    if (state.role !== 'host' || !state.mediaConn) return;
+    const pc = state.mediaConn.peerConnection;
+    if (!pc) return;
+    try {
+      const stats = await pc.getStats();
+      const sample = {};
+      let outbound = null, remoteInbound = null, pair = null;
+      stats.forEach(report => {
+        if (report.type === 'outbound-rtp' && report.kind === 'video') outbound = report;
+        if (report.type === 'remote-inbound-rtp' && report.kind === 'video') remoteInbound = report;
+        if (report.type === 'candidate-pair' && report.state === 'succeeded') pair = report;
+      });
+      const now = Date.now();
+      const prev = state.lastFlowStats;
+      let sentBitrateKbps = 0;
+      if (outbound && prev && now > prev.at) {
+        const dt = (now - prev.at) / 1000;
+        sentBitrateKbps = Math.round(
+          Math.max(0, (outbound.bytesSent || 0) - prev.bytesSent) * 8 / dt / 1000);
+        const sentDelta = Math.max(0, (outbound.packetsSent || 0) - prev.packetsSent);
+        const lostDelta = remoteInbound
+          ? Math.max(0, (remoteInbound.packetsLost || 0) - prev.packetsLost) : 0;
+        if (sentDelta + lostDelta > 0) sample.lossRatio = lostDelta / (sentDelta + lostDelta);
+        const encodedDelta = Math.max(0, (outbound.framesEncoded || 0) - prev.framesEncoded);
+        const droppedDelta = Math.max(0,
+          (outbound.framesDiscardedOnSend || 0) - prev.framesDiscardedOnSend);
+        if (encodedDelta + droppedDelta > 0) {
+          sample.droppedRatio = droppedDelta / (encodedDelta + droppedDelta);
+        }
+      }
+      if (outbound) {
+        state.lastFlowStats = {
+          at: now,
+          bytesSent: outbound.bytesSent || 0,
+          packetsSent: outbound.packetsSent || 0,
+          packetsLost: remoteInbound ? (remoteInbound.packetsLost || 0) : 0,
+          framesEncoded: outbound.framesEncoded || 0,
+          framesDiscardedOnSend: outbound.framesDiscardedOnSend || 0
+        };
+        sample.qualityLimitedByBandwidth =
+          outbound.qualityLimitationReason === 'bandwidth';
+      }
+      if (remoteInbound) {
+        if (remoteInbound.jitter != null) sample.jitterMs = remoteInbound.jitter * 1000;
+        if (remoteInbound.roundTripTime != null) sample.rttMs = remoteInbound.roundTripTime * 1000;
+        if (sample.lossRatio == null && remoteInbound.fractionLost != null) {
+          sample.lossRatio = remoteInbound.fractionLost;
+        }
+      }
+      if (pair) {
+        if (pair.availableOutgoingBitrate) {
+          sample.availableBitrateBps = pair.availableOutgoingBitrate;
+        }
+        if (sample.rttMs == null && pair.currentRoundTripTime != null) {
+          sample.rttMs = pair.currentRoundTripTime * 1000;
+        }
+      }
+      if (!state.adaptive) resetAdaptiveFlow();
+      const decision = lib.adaptiveStep(state.adaptive, sample, now);
+      applySenderQuality(state.mediaConn, decision);
+      // Qualidade efetiva real (medida, não inventada) na barra da sessão.
+      const width = outbound && outbound.frameWidth;
+      const height = outbound && outbound.frameHeight;
+      const fps = outbound && outbound.framesPerSecond;
+      $('session-stats').textContent =
+        'Enviando ' + decision.profile.label +
+        (width ? ' • ' + width + '×' + height : '') +
+        (fps ? ' • ' + Math.round(fps) + ' fps' : '') +
+        (sentBitrateKbps ? ' • ' + sentBitrateKbps.toLocaleString('pt-BR') + ' kbps' : '') +
+        (sample.rttMs != null ? ' • latência ' + Math.round(sample.rttMs) + ' ms' : '');
+    } catch (_) { /* getStats é opcional; a sessão continua */ }
+  }, 1000);
 }
 
 // ---------- Visualizador: conectar pelo código ----------
@@ -426,6 +570,7 @@ async function connectToPartner(options) {
       state.role = 'viewer';
       state.remotePermissions = msg.permissions || null;
       wireDataConnection(conn, true);
+      openMouseChannel(conn.peer);
       populateRemoteMonitors(msg.monitors || [], msg.selectedMonitor || 0);
       showSessionUi('viewer');
       addRecent(code);
@@ -469,6 +614,7 @@ function handleIncomingCall(call) {
     return;
   }
   state.mediaConn = call;
+  preferEfficientCodecs(call);
   call.answer();
   call.on('stream', (stream) => {
     const video = $('remote-video');
@@ -540,26 +686,20 @@ async function handleDataMessage(msg) {
   if (state.role !== 'host') return;
 
   if (msg.type === 'input') {
-    if (!settings.allowControl) return;
-    if (!api) return;
-    try {
-      await api.injectInput(Object.assign({}, msg.input, {
-        bounds: state.hostBounds,
-        scaleFactor: state.hostScale
-      }));
-    } catch (err) {
-      sendData({ type: 'control-error', message: err.message });
-      toast(err.message);
-    }
+    if (!settings.allowControl || !api) return;
+    // Clique/roda/tecla confiáveis: barreira para movimentos velhos e
+    // injeção em ordem (a posição final vai dentro da própria mensagem).
+    if (msg.input && msg.input.seq) hostMouse.barrier(msg.input.seq);
+    queueHostInput(msg.input);
     return;
   }
   if (msg.type === 'quality') {
-    if (QUALITY[msg.quality]) {
-      settings.quality = msg.quality;
-      persistConnectionState();
-      $('quality-select').value = msg.quality;
-      applySenderQuality(state.mediaConn);
-    }
+    settings.quality = lib.normalizeQuality(msg.quality);
+    persistConnectionState();
+    $('quality-select').value = settings.quality;
+    $('session-quality').value = settings.quality;
+    resetAdaptiveFlow();
+    applySenderQuality(state.mediaConn);
     return;
   }
   if (msg.type === 'switch-monitor') {
@@ -570,6 +710,8 @@ async function handleDataMessage(msg) {
       const sender = state.mediaConn && state.mediaConn.peerConnection
         .getSenders().find(s => s.track && s.track.kind === 'video');
       if (sender && newTrack) await sender.replaceTrack(newTrack);
+      state.appliedFlowKey = '';
+      applySenderQuality(state.mediaConn);
       if (state.localStream) state.localStream.getTracks().forEach(t => t.stop());
       state.localStream = newStream;
       $('monitor-select').value = String(index);
@@ -628,6 +770,13 @@ function endSession(notifyPeer) {
   abortAllTransfers('Sessão encerrada');
   if (notifyPeer) sendData({ type: 'disconnect' });
   clearInterval(state.statsTimer);
+  clearInterval(state.flowTimer);
+  if (state.mouseConn) { try { state.mouseConn.close(); } catch (_) {} }
+  state.mouseConn = null;
+  state.adaptive = null;
+  state.lastFlowStats = null;
+  state.appliedFlowKey = '';
+  hideLocalCursor();
   if (state.mediaConn) { try { state.mediaConn.close(); } catch (_) {} }
   if (state.dataConn) { try { state.dataConn.close(); } catch (_) {} }
   if (state.localStream) state.localStream.getTracks().forEach(t => t.stop());
@@ -650,6 +799,75 @@ function endSession(notifyPeer) {
 }
 
 // ---------- Entrada do visualizador (mouse/teclado) ----------
+// Mouse rápido: movimentos coalescidos por frame de animação (só a
+// posição mais recente, sem fila de eventos velhos) por um canal de
+// dados sem ordem; cliques, roda e teclado vão pelo canal confiável,
+// com sequência que invalida qualquer movimento anterior atrasado.
+let mouseSeq = 0;
+const viewerMouse = lib.createMouseCoalescer();
+const hostMouse = lib.createMouseCoalescer();
+let mouseRafPending = false;
+
+function openMouseChannel(peerId) {
+  if (!state.peer) return;
+  try {
+    // reliable:false no PeerJS = canal sem ordem (não espera o pacote
+    // anterior); movimento velho que chegar depois é descartado pela
+    // sequência no host.
+    const conn = state.peer.connect(peerId, {
+      reliable: false,
+      metadata: { kind: 'mouse-move', fromCode: identity.code }
+    });
+    state.mouseConn = conn;
+    conn.on('error', () => { /* movimentos caem para o canal confiável */ });
+  } catch (_) { /* idem */ }
+}
+
+function handleMouseMoveMessage(msg) {
+  if (state.role !== 'host' || !settings.allowControl || !api) return;
+  if (!msg || msg.t !== 'm') return;
+  if (!hostMouse.acceptRemote(Number(msg.s) || 0)) return; // velho: descarta
+  queueHostMove({
+    type: 'mouse', action: 'move',
+    x: Math.min(1, Math.max(0, Number(msg.x) || 0)),
+    y: Math.min(1, Math.max(0, Number(msg.y) || 0)),
+    button: 0, deltaY: 0
+  });
+}
+
+// Injeção no host sem atrasos: movimentos pendentes são substituídos
+// pelo mais recente; cliques/teclas entram na fila em ordem.
+let hostInputBusy = false;
+let hostPendingMove = null;
+const hostInputQueue = [];
+function queueHostMove(input) {
+  hostPendingMove = input;
+  pumpHostInput();
+}
+function queueHostInput(input) {
+  hostPendingMove = null; // posição final já vai no clique/roda
+  hostInputQueue.push(input);
+  pumpHostInput();
+}
+async function pumpHostInput() {
+  if (hostInputBusy) return;
+  const input = hostInputQueue.length ? hostInputQueue.shift() : hostPendingMove;
+  if (!input) return;
+  if (input === hostPendingMove) hostPendingMove = null;
+  hostInputBusy = true;
+  try {
+    await api.injectInput(Object.assign({}, input, {
+      bounds: state.hostBounds,
+      scaleFactor: state.hostScale
+    }));
+  } catch (err) {
+    sendData({ type: 'control-error', message: err.message });
+    toast(err.message);
+  }
+  hostInputBusy = false;
+  pumpHostInput();
+}
+
 function videoPoint(event) {
   const video = $('remote-video');
   return lib.normalizePoint(
@@ -657,49 +875,96 @@ function videoPoint(event) {
     video.getBoundingClientRect(), video.videoWidth, video.videoHeight
   );
 }
+
+// Cursor local imediato: segue o mouse sem esperar o vídeo voltar.
+function moveLocalCursor(event) {
+  const cursor = $('local-cursor');
+  const wrap = $('video-wrap');
+  if (!cursor || !wrap) return;
+  const rect = wrap.getBoundingClientRect();
+  cursor.style.transform = 'translate(' + (event.clientX - rect.left) + 'px,' +
+    (event.clientY - rect.top) + 'px)';
+  cursor.classList.remove('hidden');
+}
+function hideLocalCursor() {
+  const cursor = $('local-cursor');
+  if (cursor) cursor.classList.add('hidden');
+}
+
+function flushMouseMove() {
+  mouseRafPending = false;
+  const item = viewerMouse.take();
+  if (!item || state.role !== 'viewer') return;
+  const conn = state.mouseConn;
+  const buffered = conn && conn.dataChannel ? conn.dataChannel.bufferedAmount : 0;
+  if (conn && conn.open && buffered < 16384) {
+    // Mensagem compacta: só sequência e posição arredondada.
+    conn.send({ t: 'm', s: item.seq,
+      x: Math.round(item.x * 10000) / 10000,
+      y: Math.round(item.y * 10000) / 10000 });
+  } else if (!conn || !conn.open) {
+    // Sem o canal rápido, o movimento vai pelo confiável (coalescido).
+    sendData({ type: 'input', input: {
+      type: 'mouse', action: 'move', x: item.x, y: item.y,
+      button: 0, deltaY: 0, seq: item.seq
+    }});
+  }
+  // Buffer cheio: descarta este movimento; o próximo já traz posição nova.
+}
+
 function sendMouse(event, action) {
   if (state.role !== 'viewer') return;
   const point = videoPoint(event);
   if (!point) return;
+  if (action === 'move') {
+    mouseSeq += 1;
+    viewerMouse.offer(mouseSeq, point.x, point.y);
+    if (!mouseRafPending) {
+      mouseRafPending = true;
+      requestAnimationFrame(flushMouseMove);
+    }
+    return;
+  }
+  // Clique/arrastar/roda: confiável, em ordem, com a posição final.
+  mouseSeq += 1;
+  viewerMouse.barrier(mouseSeq);
   sendData({
     type: 'input',
     input: {
       type: 'mouse', action, x: point.x, y: point.y,
-      button: event.button || 0, deltaY: event.deltaY || 0
+      button: event.button || 0, deltaY: event.deltaY || 0, seq: mouseSeq
     }
   });
 }
+
+function sendKey(event, action) {
+  if (state.role !== 'viewer') return;
+  event.preventDefault();
+  mouseSeq += 1;
+  viewerMouse.barrier(mouseSeq);
+  sendData({ type: 'input', input: {
+    type: 'key', action, key: event.key, seq: mouseSeq,
+    ctrlKey: event.ctrlKey, altKey: event.altKey,
+    shiftKey: event.shiftKey, metaKey: event.metaKey
+  }});
+}
+
 function wireViewerInput() {
   const video = $('remote-video');
-  let lastMove = 0;
   video.addEventListener('mousemove', (e) => {
-    const now = Date.now();
-    if (now - lastMove < 16) return; // ~60 eventos/s no máximo
-    lastMove = now;
+    if (state.role !== 'viewer') return;
+    moveLocalCursor(e);
     sendMouse(e, 'move');
   });
-  video.addEventListener('mousedown', (e) => { video.focus(); sendMouse(e, 'down'); });
+  video.addEventListener('mouseleave', hideLocalCursor);
+  video.addEventListener('mousedown', (e) => { video.focus(); moveLocalCursor(e); sendMouse(e, 'down'); });
   video.addEventListener('mouseup', (e) => sendMouse(e, 'up'));
   video.addEventListener('dblclick', (e) => sendMouse(e, 'doubleclick'));
   video.addEventListener('wheel', (e) => { e.preventDefault(); sendMouse(e, 'wheel'); }, { passive: false });
   video.addEventListener('contextmenu', (e) => e.preventDefault());
   video.tabIndex = 0;
-  video.addEventListener('keydown', (e) => {
-    if (state.role !== 'viewer') return;
-    e.preventDefault();
-    sendData({ type: 'input', input: {
-      type: 'key', action: 'down', key: e.key,
-      ctrlKey: e.ctrlKey, altKey: e.altKey, shiftKey: e.shiftKey, metaKey: e.metaKey
-    }});
-  });
-  video.addEventListener('keyup', (e) => {
-    if (state.role !== 'viewer') return;
-    e.preventDefault();
-    sendData({ type: 'input', input: {
-      type: 'key', action: 'up', key: e.key,
-      ctrlKey: e.ctrlKey, altKey: e.altKey, shiftKey: e.shiftKey, metaKey: e.metaKey
-    }});
-  });
+  video.addEventListener('keydown', (e) => sendKey(e, 'down'));
+  video.addEventListener('keyup', (e) => sendKey(e, 'up'));
 }
 
 // ---------- Estatísticas reais da conexão ----------
@@ -728,7 +993,9 @@ function startStats() {
           rtt = Math.round(report.currentRoundTripTime * 1000);
         }
       });
+      const qualityLabel = height >= 700 ? '720p' : height >= 430 ? '480p' : '';
       $('session-stats').textContent =
+        (qualityLabel ? qualityLabel + ' • ' : '') +
         (width ? width + '×' + height + ' • ' : '') +
         (fps ? Math.round(fps) + ' fps • ' : '') +
         (bitrate ? bitrate.toLocaleString('pt-BR') + ' kbps • ' : '') +
@@ -1486,11 +1753,13 @@ function initUi() {
     settings.allowControl = $('perm-control').checked;
     settings.allowFiles = $('perm-files').checked;
     settings.allowClipboard = $('perm-clipboard').checked;
-    settings.quality = $('quality-select').value;
+    settings.quality = lib.normalizeQuality($('quality-select').value);
+    $('quality-select').value = settings.quality;
     $('session-quality').value = settings.quality;
     persistConnectionState();
     if (state.role === 'host') {
       sendPermissions();
+      resetAdaptiveFlow();
       applySenderQuality(state.mediaConn);
     }
   };
@@ -1560,11 +1829,12 @@ function initUi() {
     else if (wrap.requestFullscreen) wrap.requestFullscreen();
   };
   $('session-quality').onchange = (e) => {
-    settings.quality = e.target.value;
+    settings.quality = lib.normalizeQuality(e.target.value);
     persistConnectionState();
     $('quality-select').value = settings.quality;
+    $('session-quality').value = settings.quality;
     if (state.role === 'viewer') sendData({ type: 'quality', quality: settings.quality });
-    if (state.role === 'host') applySenderQuality(state.mediaConn);
+    if (state.role === 'host') { resetAdaptiveFlow(); applySenderQuality(state.mediaConn); }
   };
   $('remote-monitor-select').onchange = (e) => {
     if (state.role === 'viewer') {
