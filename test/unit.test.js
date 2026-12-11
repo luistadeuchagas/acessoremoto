@@ -262,4 +262,69 @@ assert.strictEqual(coalescer.acceptRemote(4), false); // atrasado pós-clique
 assert.strictEqual(coalescer.acceptRemote(6), true);
 assert.strictEqual(coalescer.acceptRemote(6), false); // duplicado
 
+
+// ---- Gerenciador de arquivos: pastas dos dois computadores ----
+// Caminhos Windows: normaliza, resolve ".." sem escapar da unidade e
+// recusa relativo, curinga, UNC e dispositivo.
+assert.strictEqual(lib.normalizeWindowsPath('c:/Users/Luis/Downloads'), 'C:\\Users\\Luis\\Downloads');
+assert.strictEqual(lib.normalizeWindowsPath('C:\\Users\\Luis\\..\\Downloads'), 'C:\\Users\\Downloads');
+assert.strictEqual(lib.normalizeWindowsPath('C:\\..\\..\\Windows'), 'C:\\Windows');
+assert.strictEqual(lib.normalizeWindowsPath('C:'), 'C:\\');
+assert.strictEqual(lib.normalizeWindowsPath('Users\\Luis'), null);
+assert.strictEqual(lib.normalizeWindowsPath('..\\etc\\passwd'), null);
+assert.strictEqual(lib.normalizeWindowsPath('\\\\servidor\\compartilhado'), null);
+assert.strictEqual(lib.normalizeWindowsPath('\\\\.\\C:'), null);
+assert.strictEqual(lib.normalizeWindowsPath('C:\\Temp\\*.txt'), null);
+assert.strictEqual(lib.normalizeWindowsPath('C:\\Temp\\a:b.txt'), null);
+assert.strictEqual(lib.normalizeWindowsPath(''), null);
+assert.strictEqual(lib.normalizeWindowsPath(null), null);
+// Navegação: subir nível até as unidades
+assert.strictEqual(lib.parentWindowsPath('C:\\Users\\Luis'), 'C:\\Users');
+assert.strictEqual(lib.parentWindowsPath('C:\\Users'), 'C:\\');
+assert.strictEqual(lib.parentWindowsPath('C:\\'), null);
+assert.strictEqual(lib.isDriveRoot('D:\\'), true);
+assert.strictEqual(lib.joinWindowsPath('C:\\Temp', 'arquivo.txt'), 'C:\\Temp\\arquivo.txt');
+assert.strictEqual(lib.joinWindowsPath('C:\\', 'arquivo.txt'), 'C:\\arquivo.txt');
+assert.strictEqual(lib.joinWindowsPath('C:\\Temp', '../fora.txt'), null);
+assert.strictEqual(lib.joinWindowsPath('C:\\Temp', 'sub/arquivo.txt'), null);
+assert.ok(lib.joinWindowsPath('C:\\Temp', 'n'.repeat(200) + '.txt').length > 200);
+assert.strictEqual(lib.isPathInsideFolder('C:\\Temp', 'C:\\Temp\\a.txt'), true);
+assert.strictEqual(lib.isPathInsideFolder('C:\\Temp', 'C:\\Temp2\\a.txt'), false);
+assert.strictEqual(lib.isPathInsideFolder('C:\\Temp', 'C:\\Windows\\a.txt'), false);
+// Pedido de listagem: unidades, paginação limitada, inválido recusado
+assert.deepStrictEqual(lib.validateListRequest({}),
+  { path: null, offset: 0, limit: lib.DIR_PAGE_SIZE });
+assert.deepStrictEqual(lib.validateListRequest({ path: 'drives', offset: -5, limit: 99999 }),
+  { path: null, offset: 0, limit: lib.DIR_PAGE_MAX });
+assert.deepStrictEqual(lib.validateListRequest({ path: 'd:/Dados', offset: 200, limit: 50 }),
+  { path: 'D:\\Dados', offset: 200, limit: 50 });
+assert.strictEqual(lib.validateListRequest({ path: '..\\segredo' }), null);
+assert.strictEqual(lib.validateListRequest({ path: '\\\\servidor\\x' }), null);
+// Ordenação: pastas primeiro, nome natural (2 antes de 10)
+const sorted = lib.sortDirEntries([
+  { name: 'arquivo10.txt', type: 'file' },
+  { name: 'Pasta B', type: 'dir' },
+  { name: 'arquivo2.txt', type: 'file' },
+  { name: 'Pasta A', type: 'dir' }
+]);
+assert.deepStrictEqual(sorted.map(e => e.name),
+  ['Pasta A', 'Pasta B', 'arquivo2.txt', 'arquivo10.txt']);
+// Paginação de pasta enorme
+const many = Array.from({ length: 1000 }, (_, i) => ({ name: 'f' + i, type: 'file' }));
+let page = lib.paginateEntries(many, 0, 200);
+assert.strictEqual(page.entries.length, 200);
+assert.strictEqual(page.total, 1000);
+assert.strictEqual(page.hasMore, true);
+page = lib.paginateEntries(many, 800, 200);
+assert.strictEqual(page.entries.length, 200);
+assert.strictEqual(page.hasMore, false);
+page = lib.paginateEntries(many, 5000, 200);
+assert.strictEqual(page.entries.length, 0);
+assert.strictEqual(page.hasMore, false);
+// Entrada da listagem: só caminho válido entra no painel
+assert.strictEqual(lib.normalizeDirEntry({ name: 'x', path: '..\\x', type: 'file' }), null);
+assert.deepStrictEqual(
+  lib.normalizeDirEntry({ name: 'a.txt', path: 'C:\\Temp\\a.txt', type: 'file', size: 5, mtime: 9 }),
+  { name: 'a.txt', path: 'C:\\Temp\\a.txt', type: 'file', size: 5, mtime: 9 });
+
 console.log('Todos os testes passaram.');
