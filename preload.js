@@ -29,5 +29,11 @@ contextBridge.exposeInMainWorld('remoteApi', {
   fileReceiveAbort: (id) => ipcRenderer.invoke('file-receive-abort', id),
   fileHashStart: (id) => ipcRenderer.invoke('file-hash-start', id),
   fileHashUpdate: (id, data) => ipcRenderer.invoke('file-hash-update', id, data),
-  fileHashFinish: (id) => ipcRenderer.invoke('file-hash-finish', id)
+  fileHashFinish: (id) => ipcRenderer.invoke('file-hash-finish', id),
+  fsList: (request) => ipcRenderer.invoke('fs-list', request),
+  fsPlaces: () => ipcRenderer.invoke('fs-places'),
+  fsStat: (filePath) => ipcRenderer.invoke('fs-stat', filePath),
+  fileReadOpen: (info) => ipcRenderer.invoke('file-read-open', info),
+  fileReadChunk: (id, offset, length) => ipcRenderer.invoke('file-read-chunk', id, offset, length),
+  fileReadClose: (id) => ipcRenderer.invoke('file-read-close', id)
 });
