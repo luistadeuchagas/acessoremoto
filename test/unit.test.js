@@ -327,4 +327,52 @@ assert.deepStrictEqual(
   lib.normalizeDirEntry({ name: 'a.txt', path: 'C:\\Temp\\a.txt', type: 'file', size: 5, mtime: 9 }),
   { name: 'a.txt', path: 'C:\\Temp\\a.txt', type: 'file', size: 5, mtime: 9 });
 
+
+// ---- Encerramento sincronizado nos dois PCs ----
+// Ligado por padrão: só desliga com false explícito.
+assert.strictEqual(lib.normalizeEndBothSides(undefined), true);
+assert.strictEqual(lib.normalizeEndBothSides(true), true);
+assert.strictEqual(lib.normalizeEndBothSides(false), false);
+// Clique local com a opção ligada: avisa, espera confirmação, limpa tudo.
+let endPlan = lib.planSessionEnd({ source: 'local', endBothSides: true });
+assert.strictEqual(endPlan.notifyPeer, true);
+assert.strictEqual(endPlan.awaitAck, true);
+assert.strictEqual(endPlan.cleanupLocal, true);
+assert.strictEqual(endPlan.cancelTransfers, true);
+assert.strictEqual(endPlan.returnHome, true);
+assert.ok(endPlan.logMessage.includes('também no outro PC'));
+// Opção desligada: fecha só aqui, sem aviso sincronizado.
+endPlan = lib.planSessionEnd({ source: 'local', endBothSides: false });
+assert.strictEqual(endPlan.notifyPeer, false);
+assert.strictEqual(endPlan.awaitAck, false);
+assert.strictEqual(endPlan.cleanupLocal, true);
+// Aviso do parceiro: confirma e encerra também neste PC.
+endPlan = lib.planSessionEnd({ source: 'remote', endBothSides: true });
+assert.strictEqual(endPlan.sendAck, true);
+assert.strictEqual(endPlan.notifyPeer, false);
+assert.ok(endPlan.logMessage.includes('também neste PC'));
+// Queda/fechamento do outro lado: limpa localmente do mesmo jeito.
+endPlan = lib.planSessionEnd({ source: 'peer-drop' });
+assert.strictEqual(endPlan.cleanupLocal, true);
+assert.strictEqual(endPlan.cancelTransfers, true);
+assert.ok(endPlan.logMessage.includes('caiu'));
+// Mensagens do protocolo (inclui o 'disconnect' antigo).
+assert.strictEqual(lib.isSessionEndMessage({ type: 'session-end', endId: 'x' }), true);
+assert.strictEqual(lib.isSessionEndMessage({ type: 'disconnect' }), true);
+assert.strictEqual(lib.isSessionEndMessage({ type: 'chat' }), false);
+assert.strictEqual(lib.isSessionEndAck({ type: 'session-end-ack', endId: 'x' }, 'x'), true);
+assert.strictEqual(lib.isSessionEndAck({ type: 'session-end-ack', endId: 'y' }, 'x'), false);
+// Coordenador idempotente: clique repetido/ack atrasado não reencerra.
+const endCoord = lib.createSessionEndCoordinator();
+assert.strictEqual(endCoord.beginLocal('e1'), true);
+assert.strictEqual(endCoord.beginLocal('e2'), false);
+assert.strictEqual(endCoord.acceptAck({ type: 'session-end-ack', endId: 'e2' }), false);
+assert.strictEqual(endCoord.acceptAck({ type: 'session-end-ack', endId: 'e1' }), true);
+assert.strictEqual(endCoord.finish(), true);
+assert.strictEqual(endCoord.finish(), false);
+assert.strictEqual(endCoord.beginRemote('e3'), false);
+endCoord.reset(); // pronto para a próxima sessão
+assert.strictEqual(endCoord.beginRemote('e3'), true);
+assert.strictEqual(endCoord.finish(), true);
+
 console.log('Todos os testes passaram.');
