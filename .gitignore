@@ -8,3 +8,5 @@ dist/
 *password*
 config.json
 build/icon.png
+build/installerSidebar.bmp
+build/installerHeader.bmp
