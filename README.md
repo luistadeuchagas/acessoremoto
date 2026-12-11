@@ -107,8 +107,9 @@ Na aba **Transferência de arquivos**, durante a sessão:
 ## Permissões e funções da sessão
 
 Nas configurações você controla: permitir controle de mouse/teclado,
-transferência de arquivos, sincronização de clipboard e qualidade de
-imagem (Automática/Alta/Equilibrada/Rápida). O controle usa coordenadas
+transferência de arquivos, sincronização de clipboard e qualidade da
+transmissão (**Automática**, **720p** ou **480p**, trocável durante a
+sessão sem reconectar). O controle usa coordenadas
 normalizadas mapeadas para a resolução e escala (DPI) reais do monitor
 compartilhado. Reiniciar o PC remoto exige confirmação explícita dos dois
 lados. Não há modo oculto nem inicialização silenciosa.
@@ -121,7 +122,7 @@ lados. Não há modo oculto nem inicialização silenciosa.
 3. Abra a aba **Actions**: o fluxo **Build Acesso Remoto ON (Windows .exe)**
    roda os testes e gera o executável.
 4. Baixe o artefato **Acesso-Remoto-ON-Windows** — dentro está o
-   **instalador** `Acesso-Remoto-ON-Setup-1.3.0.exe` (não é portátil).
+   **instalador** `Acesso-Remoto-ON-Setup-1.4.0.exe` (não é portátil).
 5. Rode o Setup **nos dois PCs**: assistente de instalação em português
    e **em tema preto**, com escolha da pasta, atalho na área de trabalho
    e no menu Iniciar, instalação por usuário (sem exigir administrador)
@@ -140,7 +141,7 @@ Requer Node.js 20+.
 npm install
 npm test
 npm start
-npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.3.0.exe (instalador NSIS)
+npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.4.0.exe (instalador NSIS)
 ```
 
 ## Como funciona por dentro
@@ -152,8 +153,24 @@ npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.3.0.exe (instalador NSIS)
   trafega. Senha de acesso automático: trafega somente dentro do canal de
   dados criptografado do WebRTC e é conferida contra o hash scrypt no
   processo principal do PC acessado.
-- Tela via captura de desktop do Electron (ideal 1080p/30fps, adaptativo);
-  mouse/teclado injetados com `@nut-tree-fork/nut-js`, carregado sob demanda
+- Tela via captura de desktop do Electron (máximo 720p30) com **controle
+  de fluxo adaptativo**: a cada segundo o programa lê as estatísticas
+  reais da conexão (perda de pacotes, latência, jitter, banda disponível,
+  frames descartados) e ajusta resolução/bitrate/fps numa escada
+  480p↔720p — desce rápido quando a internet oscila, para o vídeo não
+  travar, e sobe devagar (com histerese) quando ela melhora. Tetos:
+  **480p** = 854×480, até ~1,2 Mbps; **720p** = 1280×720, até ~2,5 Mbps,
+  30 fps alvo caindo para 20–24 fps em rede ruim mantendo a fluidez.
+  A barra da sessão mostra a qualidade efetiva medida (resolução/fps/
+  bitrate reais), sem número inventado.
+- **Mouse rápido:** movimentos são coalescidos por frame de animação
+  (só a posição mais recente, sem fila de eventos velhos) e vão por um
+  canal de dados sem ordem, com sequência que descarta movimento
+  atrasado; cliques, roda e teclado vão pelo canal confiável, em ordem,
+  com a posição final dentro da mensagem — clique não se perde nem
+  chega antes do movimento final. O cursor na tela de quem controla é
+  local e imediato, sem esperar o vídeo voltar.
+- Mouse/teclado injetados com `@nut-tree-fork/nut-js`, carregado sob demanda
   (se o binário nativo falhar, o app avisa e o restante continua funcionando).
 
 ## Compatibilidade com Windows 7, 8, 8.1, 10 e 11
@@ -187,4 +204,6 @@ arquivos) continua funcionando.
 - **Wake-on-LAN:** não incluído nesta versão.
 - O executável não é assinado digitalmente (SmartScreen/antivírus podem
   alertar). Distribuir sem alerta exige certificado de assinatura de código.
-- Qualidade e latência dependem do upload de quem compartilha a tela.
+- Qualidade e latência dependem do upload de quem compartilha a tela;
+  em internet muito fraca o adaptativo mantém o vídeo fluido em 480p,
+  mas não cria banda que não existe.
