@@ -126,8 +126,20 @@ pasta enorme não travar. Durante a sessão:
 ## Permissões e funções da sessão
 
 Nas configurações você controla: permitir controle de mouse/teclado,
-transferência de arquivos, sincronização de clipboard e qualidade da
-transmissão (**Automática**, **720p** ou **480p**, trocável durante a
+transferência de arquivos, sincronização de clipboard, qualidade da
+transmissão e o **encerramento nos dois PCs**. A opção **"Encerrar
+também no PC controlado quando quem conectou encerrar"** vem **ligada
+por padrão**: ao clicar em **Desconectar**, quem conectou avisa o outro
+computador, que encerra a sessão por completo na hora — para de
+compartilhar a tela, fecha os canais de controle/mouse, cancela
+transferências em andamento (apagando o arquivo parcial), some a faixa
+de sessão ativa e os dois voltam ao início, prontos para nova conexão,
+com o encerramento registrado na Atividade dos dois lados. Vale também
+no sentido contrário (o PC controlado encerra, quem conectou fecha a
+aba Tela remota e volta ao início) e quando o programa do outro lado é
+fechado ou a conexão cai — nada de sessão fantasma. Se você desligar a
+opção, o Desconectar fecha só neste PC, sem o aviso de encerramento
+sincronizado ao parceiro. A qualidade (**Automática**, **720p** ou **480p**, trocável durante a
 sessão sem reconectar). O controle usa coordenadas
 normalizadas mapeadas para a resolução e escala (DPI) reais do monitor
 compartilhado. Reiniciar o PC remoto exige confirmação explícita dos dois
@@ -141,7 +153,7 @@ lados. Não há modo oculto nem inicialização silenciosa.
 3. Abra a aba **Actions**: o fluxo **Build Acesso Remoto ON (Windows .exe)**
    roda os testes e gera o executável.
 4. Baixe o artefato **Acesso-Remoto-ON-Windows** — dentro está o
-   **instalador** `Acesso-Remoto-ON-Setup-1.5.0.exe` (não é portátil).
+   **instalador** `Acesso-Remoto-ON-Setup-1.6.0.exe` (não é portátil).
 5. Rode o Setup **nos dois PCs**: assistente de instalação em português
    e **em tema preto**, com escolha da pasta, atalho na área de trabalho
    e no menu Iniciar, instalação por usuário (sem exigir administrador)
@@ -160,7 +172,7 @@ Requer Node.js 20+.
 npm install
 npm test
 npm start
-npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.5.0.exe (instalador NSIS)
+npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.6.0.exe (instalador NSIS)
 ```
 
 ## Como funciona por dentro
