@@ -502,6 +502,155 @@ ipcMain.handle('restart-computer', async () => {
 });
 
 
+
+// ---------------- Gerenciador de arquivos: pastas deste PC ----------------
+// Listagem paginada (pastas primeiro) para o painel "Meu computador" e
+// para responder ao painel remoto do parceiro durante a sessão
+// autorizada. Só caminhos locais absolutos validados em lib.js:
+// sem caminho relativo, curinga, dispositivo ou rede UNC. Somente
+// leitura aqui — nada de apagar/renomear/executar arquivo.
+function listDrives() {
+  const entries = [];
+  if (process.platform === 'win32') {
+    for (let code = 65; code <= 90; code++) {
+      const root = String.fromCharCode(code) + ':\\';
+      try {
+        if (fs.existsSync(root)) {
+          entries.push({ name: root, path: root, type: 'dir', size: 0, mtime: 0 });
+        }
+      } catch (_) { /* unidade indisponível */ }
+    }
+  } else {
+    entries.push({ name: '/', path: '/', type: 'dir', size: 0, mtime: 0 });
+  }
+  return entries;
+}
+
+async function listFolder(request) {
+  const valid = lib.validateListRequest(request);
+  if (!valid) throw new Error('Caminho inválido para listagem.');
+  if (!valid.path) {
+    const page = lib.paginateEntries(listDrives(), valid.offset, valid.limit);
+    return Object.assign({ path: null, parent: null, isDrives: true }, page);
+  }
+  let stat;
+  try {
+    stat = await fs.promises.stat(valid.path);
+  } catch (err) {
+    throw new Error(err && err.code === 'EPERM' || err && err.code === 'EACCES'
+      ? 'Sem permissão para abrir esta pasta: ' + valid.path
+      : 'Pasta não encontrada: ' + valid.path);
+  }
+  if (!stat.isDirectory()) throw new Error('Não é uma pasta: ' + valid.path);
+  let dirents;
+  try {
+    dirents = await fs.promises.readdir(valid.path, { withFileTypes: true });
+  } catch (err) {
+    throw new Error(err && (err.code === 'EPERM' || err.code === 'EACCES')
+      ? 'Sem permissão para abrir esta pasta: ' + valid.path
+      : 'Não foi possível listar a pasta: ' + err.message);
+  }
+  const basic = dirents.map((d) => ({
+    name: d.name,
+    path: lib.joinWindowsPath(valid.path, d.name),
+    type: d.isDirectory() ? 'dir' : 'file',
+    size: 0,
+    mtime: 0
+  })).filter((e) => e.path);
+  const sorted = lib.sortDirEntries(basic);
+  const page = lib.paginateEntries(sorted, valid.offset, valid.limit);
+  // Tamanho/data só da página exibida: pasta enorme não trava a listagem.
+  const entries = await Promise.all(page.entries.map(async (entry) => {
+    try {
+      const st = await fs.promises.stat(entry.path);
+      return {
+        name: entry.name, path: entry.path,
+        type: st.isDirectory() ? 'dir' : 'file',
+        size: st.isDirectory() ? 0 : st.size,
+        mtime: Math.round(st.mtimeMs)
+      };
+    } catch (_) {
+      return entry; // sem permissão no item: mostra nome/tipo mesmo assim
+    }
+  }));
+  return Object.assign({
+    path: valid.path,
+    parent: lib.parentWindowsPath(valid.path),
+    isDrives: false
+  }, page, { entries });
+}
+
+ipcMain.handle('fs-list', async (_event, request) => listFolder(request));
+ipcMain.handle('fs-places', () => ({
+  home: app.getPath('home'),
+  downloads: app.getPath('downloads'),
+  documents: app.getPath('documents'),
+  desktop: app.getPath('desktop'),
+  downloadFolder: downloadFolder()
+}));
+ipcMain.handle('fs-stat', async (_event, filePath) => {
+  const valid = lib.normalizeWindowsPath(filePath);
+  if (!valid) throw new Error('Caminho de arquivo inválido.');
+  let stat;
+  try {
+    stat = await fs.promises.stat(valid);
+  } catch (err) {
+    throw new Error(err && (err.code === 'EPERM' || err.code === 'EACCES')
+      ? 'Sem permissão para acessar: ' + valid
+      : 'Arquivo não encontrado: ' + valid);
+  }
+  return {
+    path: valid,
+    name: lib.sanitizeFileName(valid.split('\\').pop()),
+    type: stat.isDirectory() ? 'dir' : 'file',
+    size: stat.isDirectory() ? 0 : stat.size,
+    mtime: Math.round(stat.mtimeMs)
+  };
+});
+
+// Leitura em fluxo de arquivo em disco para envio (painel local ou
+// pedido do parceiro): handle aberto por transferência, pedaço a
+// pedaço, nunca o arquivo inteiro na memória.
+const readingFiles = new Map(); // id -> {handle, path, size}
+ipcMain.handle('file-read-open', async (_event, info) => {
+  const valid = lib.normalizeWindowsPath(info && info.path);
+  if (!valid) throw new Error('Caminho de arquivo inválido.');
+  const stat = await fs.promises.stat(valid).catch((err) => {
+    throw new Error(err && (err.code === 'EPERM' || err.code === 'EACCES')
+      ? 'Sem permissão para ler: ' + valid
+      : 'Arquivo não encontrado: ' + valid);
+  });
+  if (!stat.isFile()) throw new Error('Só é possível enviar arquivos, não pastas: ' + valid);
+  if (!lib.isFileSizeAllowed(stat.size)) {
+    throw new Error('Arquivo recusado: limite de 1 GB por arquivo.');
+  }
+  const handle = await fs.promises.open(valid, 'r');
+  readingFiles.set(String(info.id), { handle, path: valid, size: stat.size });
+  return {
+    path: valid,
+    name: lib.sanitizeFileName(valid.split('\\').pop()),
+    size: stat.size
+  };
+});
+ipcMain.handle('file-read-chunk', async (_event, id, offset, length) => {
+  const entry = readingFiles.get(String(id));
+  if (!entry) throw new Error('Leitura não iniciada ou já encerrada.');
+  const start = Math.max(0, Math.floor(Number(offset) || 0));
+  const wanted = Math.min(256 * 1024, Math.max(0, Math.floor(Number(length) || 0)));
+  if (start > entry.size) throw new Error('Posição de leitura fora do arquivo.');
+  const buffer = Buffer.alloc(Math.min(wanted, entry.size - start));
+  if (!buffer.length) return new Uint8Array(0);
+  const { bytesRead } = await entry.handle.read(buffer, 0, buffer.length, start);
+  return new Uint8Array(buffer.buffer, buffer.byteOffset, bytesRead);
+});
+ipcMain.handle('file-read-close', async (_event, id) => {
+  const entry = readingFiles.get(String(id));
+  if (!entry) return { closed: false };
+  readingFiles.delete(String(id));
+  await entry.handle.close().catch(() => {});
+  return { closed: true };
+});
+
 // ---------------- Transferência de arquivos (até 1 GB, em fluxo) ----------------
 // O recebimento grava em disco pedaço a pedaço (fs.createWriteStream) num
 // arquivo ".parcial"; só vira o arquivo final após conferir tamanho e hash.
@@ -523,8 +672,19 @@ ipcMain.handle('file-receive-start', async (_event, info) => {
     throw new Error('Arquivo recusado: limite de 1 GB por arquivo.');
   }
   // Sem diálogo por arquivo: a sessão remota já foi autorizada. Grava
-  // direto na pasta de destino configurada, sem sobrescrever existente.
-  const folder = downloadFolder();
+  // na pasta aberta no painel de destino quando ela foi indicada e é
+  // uma pasta local válida; senão, na pasta padrão configurada
+  // (Downloads/Acesso Remoto ON). Nunca sobrescreve existente.
+  let folder = downloadFolder();
+  if (info && info.folder) {
+    const wanted = lib.normalizeWindowsPath(info.folder);
+    if (!wanted) throw new Error('Pasta de destino inválida.');
+    const folderStat = await fs.promises.stat(wanted).catch(() => null);
+    if (!folderStat || !folderStat.isDirectory()) {
+      throw new Error('Pasta de destino não encontrada: ' + wanted);
+    }
+    folder = wanted;
+  }
   fs.mkdirSync(folder, { recursive: true });
   const finalName = lib.uniqueFileName(name, (candidate) =>
     fs.existsSync(path.join(folder, candidate)) ||
