@@ -92,6 +92,12 @@
         andamento e os dois voltam ao início, prontos para nova conexão. Vale também no
         sentido contrário. Desligado: o Desconectar fecha só neste PC, sem o aviso de
         encerramento sincronizado ao parceiro.</p>
+        <label class="switch-row"><input id="perm-minimize" type="checkbox" checked /> <span>Minimizar neste PC ao conectar (PC controlado)</span></label>
+        <p class="hint">Ligado (padrão): quando alguém conecta e a tela começa a ser
+        compartilhada, a janela do Acesso Remoto ON minimiza neste PC — a área de
+        trabalho fica livre e a transmissão mais leve. Restaure pela barra de tarefas
+        a qualquer momento para ver ou encerrar a sessão; ao encerrar, a janela volta
+        sozinha. Quem conecta (visualizador) nunca minimiza.</p>
         <label class="field-label">Pasta onde os arquivos recebidos são salvos</label>
         <p class="hint" id="download-folder">Downloads/Acesso Remoto ON (padrão)</p>
         <div class="code-row">
@@ -105,11 +111,11 @@
         <select id="quality-select" class="input">
           <option value="auto">Automática — alterna 720p/480p conforme a internet</option>
           <option value="720p">720p — até 1280×720 / 30 fps</option>
-          <option value="480p">480p — até 854×480 / 30 fps (internet lenta/oscilando)</option>
+          <option value="480p">480p — até 854×480 / 24 fps (internet lenta/oscilando)</option>
         </select>
-        <p class="hint">O controle de fluxo mantém o vídeo suave mesmo com oscilação:
-        reduz resolução/bitrate antes de travar e recupera a qualidade aos poucos
-        quando a internet melhora.</p>
+        <p class="hint">A transmissão começa leve (480p) para a navegação responder
+        na hora e o ping ficar estável; a qualidade sobe sozinha se a internet
+        aguentar e cai rápido se o ping subir, antes de travar.</p>
       </div>
 
       <div class="settings-box">
@@ -361,6 +367,7 @@
 
   <script src="lib.js"></script>
   <script src="../node_modules/peerjs/dist/peerjs.min.js"></script>
+  <script src="app-files.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
