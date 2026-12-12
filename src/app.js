@@ -8,10 +8,9 @@ const lib = window.RemoteLib;
 const api = window.remoteApi || null;
 const $ = (id) => document.getElementById(id);
 
-// STUN + TURN públicos do PeerJS (ver lib.js): sem TURN a mídia pode
-// nunca conectar em NAT simétrico/firewall, mesmo com o canal de
-// dados funcionando — sessão conectada e tela preta.
-const ICE_SERVERS = lib.ICE_SERVERS;
+// Sem config ICE própria: vale o padrão do PeerJS (STUN + TURN/relay
+// + unified-plan). Sobrescrever a config já removeu o TURN uma vez
+// (tela preta) — ver PEERJS_OPTIONS em lib.js.
 // Qualidades: Automático adaptativo, 480p e 720p (tetos em lib.js).
 // A captura é feita no máximo em 720p30 — teto maior só gastaria CPU e
 // banda sem melhorar a fluidez; o controle de fluxo reduz daí para baixo.
@@ -106,6 +105,8 @@ const state = {
   lastStats: null,
   confirmResolver: null,
   connecting: false,
+  connectFail: null, // encerra a tentativa atual (ex.: peer-unavailable)
+  pendingIncoming: null, // pedido recebido ainda sem aceite (host)
   editingFavoriteId: null,
   pendingFavorite: null,
   remotePermissions: null,
@@ -171,13 +172,9 @@ function startPeer() {
     toast('Biblioteca de conexão não carregou. Reinstale o aplicativo.');
     return;
   }
-  const peer = new Peer(lib.peerIdForCode(identity.code), {
-    host: '0.peerjs.com',
-    port: 443,
-    path: '/',
-    secure: true,
-    config: { iceServers: ICE_SERVERS }
-  });
+  // Sem `config`: o PeerJS usa o padrão dele (STUN + TURN/relay).
+  const peer = new Peer(lib.peerIdForCode(identity.code),
+    Object.assign({}, lib.PEERJS_OPTIONS));
   state.peer = peer;
 
   peer.on('open', () => {
@@ -187,14 +184,24 @@ function startPeer() {
   });
   peer.on('error', (err) => {
     console.error('PeerJS:', err.type);
+    activity('[conexão] Erro do servidor de sinalização: ' + err.type + '.');
     if (err.type === 'unavailable-id') {
       setPill('Código em uso em outra janela', 'off');
       toast('Este código já está aberto em outra janela/PC. Feche a outra cópia do app.');
     } else if (err.type === 'peer-unavailable') {
-      $('connect-status').textContent = 'Parceiro não encontrado. Confira o código e se o app está aberto lá.';
-      endSession(false);
+      // Código offline/errado: encerra a tentativa NA HORA e cancela
+      // os timers dela (antes o timeout antigo disparava depois e
+      // trocava esta mensagem pelo genérico "sem resposta").
+      const message = 'Parceiro não encontrado (código offline ou ' +
+        'errado). Confira o código e se o app está aberto lá.';
+      if (state.connectFail) state.connectFail(message);
+      else { $('connect-status').textContent = message; endSession(false); }
     } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
       setPill('Sem conexão com o servidor de sinalização', 'off');
+      if (state.connectFail) {
+        state.connectFail('Sem conexão com o servidor de sinalização. ' +
+          'Confira a internet deste PC e tente de novo.');
+      }
     }
   });
   peer.on('disconnected', () => {
@@ -230,11 +237,47 @@ function handleIncomingConnection(conn) {
   const nonce = lib.randomNonce();
   let hello = null;
   let settled = false;
+  const incomingCode = lib.codeFromPeerId(conn.peer);
+  activity('[conexão] Pedido de conexão recebido' +
+    (incomingCode ? ' do código ' + lib.formatCode(incomingCode) : '') +
+    '; abrindo o canal de dados…');
+  // Nova tentativa do mesmo parceiro (retry do visualizador quando o
+  // canal não abriu): descarta a anterior ainda sem aceite.
+  if (state.pendingIncoming && state.pendingIncoming !== conn &&
+      state.pendingIncoming.peer === conn.peer && !state.pendingConsent) {
+    state.pendingIncoming._superseded = true;
+    try { state.pendingIncoming.close(); } catch (_) {}
+  }
+  state.pendingIncoming = conn;
+  conn.on('open', () => activity('[conexão] Canal de dados aberto com o parceiro.'));
+  conn.on('iceStateChanged', (iceState) =>
+    activity('[conexão] ICE do canal de dados (host): ' + iceState + '.'));
+  conn.on('error', (err) => {
+    if (!settled) activity('[conexão] Erro no canal de dados do pedido: ' +
+      ((err && (err.type || err.message)) || err) + '.');
+  });
+  conn.on('close', () => {
+    if (state.pendingIncoming === conn) state.pendingIncoming = null;
+    if (state.pendingConsent && state.pendingConsent.conn === conn) {
+      // Visualizador desistiu/caiu enquanto aguardava o aceite:
+      // fecha o pedido aqui também, sem modal fantasma.
+      clearInterval(state.consentTimer);
+      state.pendingConsent = null;
+      $('consent-modal').classList.add('hidden');
+      activity('[conexão] O parceiro desconectou antes do aceite; pedido cancelado.');
+    } else if (!settled && !state.role && !conn._superseded) {
+      activity('[conexão] Canal do pedido fechou antes do aceite (ICE/relay ou desistência).');
+    }
+  });
 
   conn.on('data', async (msg) => {
     if (!msg || typeof msg.type !== 'string') return;
     if (msg.type === 'hello' && !hello) {
       hello = msg;
+      activity('[conexão] Pedido identificado (código ' +
+        lib.formatCode(lib.normalizeCode(msg.fromCode)) + ', modo ' +
+        (msg.mode === 'unattended' ? 'automático' : 'senha de sessão') +
+        '); conferindo a senha…');
       conn.send({ type: 'challenge', nonce, mode: msg.mode });
       return;
     }
@@ -398,11 +441,22 @@ async function acceptSession(conn, remoteCode, mode) {
   try {
     state.localStream = await captureMonitor(state.selectedMonitorIndex);
   } catch (err) {
-    conn.send({ type: 'rejected', reason: 'capture-failed' });
+    if (conn.open) conn.send({ type: 'rejected', reason: 'capture-failed' });
     closeConnSoon(conn);
     toast('Não foi possível capturar a tela: ' + err.message);
     return;
   }
+  if (!conn.open) {
+    // O visualizador desistiu/caiu durante a captura: não entra em
+    // sessão fantasma compartilhando tela para ninguém.
+    activity('[conexão] Parceiro desconectou antes do aceite ser enviado; sessão cancelada.');
+    if (state.localStream) state.localStream.getTracks().forEach(t => t.stop());
+    state.localStream = null;
+    detachLocalPreview();
+    state.sessionStartedAt = 0;
+    return;
+  }
+  state.pendingIncoming = null;
   state.role = 'host';
   state.hostFramesEncoded = 0;
   state.diagCodecLogged = false;
@@ -427,6 +481,7 @@ async function acceptSession(conn, remoteCode, mode) {
       endBothSides: settings.endBothSides
     }
   });
+  activity('[conexão] Aceite enviado ao parceiro; aguardando ele pedir a mídia.');
 
   // Não chama a mídia no mesmo instante do 'accepted': são canais
   // diferentes e a chamada podia chegar antes de o visualizador estar
@@ -634,6 +689,11 @@ function startAdaptiveFlow() {
 }
 
 // ---------- Visualizador: conectar pelo código ----------
+// Conexão por etapas, cada uma com prazo e mensagem próprios (ver
+// lib.connectStagePlan): abrir o canal (ICE/relay, com 1 retry) ->
+// desafio -> aceite (60s no host) ou acesso automático. Antes um
+// timeout único de 30s cobria tudo e fechava a conexão no meio do
+// aceite, mostrando só "sem resposta do parceiro".
 async function connectToPartner(options) {
   const opts = options || {};
   const code = lib.normalizeCode(opts.code || $('partner-code').value);
@@ -647,105 +707,167 @@ async function connectToPartner(options) {
   if (state.connecting) return; // clique repetido não cria outro pedido/tentativa
   state.connecting = true;
   $('connect-btn').disabled = true;
-  const finishConnecting = () => {
-    state.connecting = false;
-    $('connect-btn').disabled = false;
-  };
-  // Um attemptId por pedido: reenvios/reconexões deste mesmo pedido não
-  // contam como tentativas novas no outro PC.
+  // Um attemptId por pedido: o retry do canal e reenvios deste mesmo
+  // pedido não contam como tentativas novas no outro PC.
   const attemptId = lib.randomNonce();
+  const startedAt = Date.now();
+  const elapsed = () => ((Date.now() - startedAt) / 1000).toFixed(1) + 's';
+  let current = null; // tentativa vigente { conn, stage, timer, settled }
+  let authSent = false;
 
   $('partner-code').value = lib.formatCode(code);
   $('partner-mode').value = mode;
-  $('connect-status').textContent = 'Conectando a ' + lib.formatCode(code) + '…';
-  const conn = state.peer.connect(lib.peerIdForCode(code), { reliable: true });
-  state.dataConn = conn;
   state.remoteCode = code;
   state.mode = mode;
-  let authSent = false;
+  activity('[conexão] Conectando ao código ' + lib.formatCode(code) +
+    ' (' + (mode === 'unattended' ? 'acesso automático' : 'senha de sessão') + ')…');
 
-  const timeout = setTimeout(() => {
-    $('connect-status').textContent = 'Sem resposta do parceiro. Confira o código e se o app está aberto lá.';
+  const finishConnecting = () => {
+    state.connecting = false;
+    state.connectFail = null;
+    $('connect-btn').disabled = false;
+  };
+  const fail = (message) => {
+    if (!current || current.settled) return;
+    current.settled = true;
+    clearTimeout(current.timer);
+    activity('[conexão +' + elapsed() + '] ' + message);
+    $('connect-status').textContent = message;
     finishConnecting();
     endSession(false);
-  }, 30000);
+  };
+  // peer-unavailable / queda do broker encerram a tentativa na hora,
+  // cancelando os timers (sem o genérico "sem resposta" depois).
+  state.connectFail = fail;
 
-  conn.on('open', () => {
-    conn.send({ type: 'hello', fromCode: identity.code, mode, attemptId });
-  });
-  conn.on('data', async (msg) => {
-    if (!msg || typeof msg.type !== 'string') return;
-    if (msg.type === 'challenge') {
-      if (authSent) return; // desafio repetido do mesmo pedido: não reenvia
-      authSent = true;
-      if (mode === 'session') {
-        // Só a prova com hash trafega; a senha de sessão não é enviada.
-        conn.send({ type: 'auth', attemptId, proof: lib.sessionProof(msg.nonce, password) });
-        $('connect-status').textContent = 'Senha conferida. Aguardando o parceiro aceitar na tela dele…';
-      } else {
-        // A senha de acesso automático vai somente pelo canal de dados
-        // criptografado do WebRTC e é conferida contra o hash no outro PC.
-        conn.send({ type: 'auth', attemptId, secret: password });
-        $('connect-status').textContent = 'Conferindo a senha de acesso automático…';
+  const armStage = (attempt, stage) => {
+    attempt.stage = stage;
+    const plan = lib.connectStagePlan(stage, mode, attempt.number);
+    $('connect-status').textContent = plan.status;
+    clearTimeout(attempt.timer);
+    attempt.timer = setTimeout(() => {
+      if (current !== attempt || attempt.settled) return;
+      if (plan.retry) {
+        activity('[conexão +' + elapsed() + '] Canal não abriu em ' +
+          (plan.timeoutMs / 1000) + 's (ICE/relay lento); tentando de novo…');
+        attempt.settled = true;
+        try { attempt.conn.close(); } catch (_) {}
+        startAttempt(attempt.number + 1);
+        return;
       }
-      return;
-    }
-    if (msg.type === 'accepted') {
-      clearTimeout(timeout);
-      finishConnecting();
-      state.role = 'viewer';
-      state.sessionStartedAt = Date.now();
-      state.diagCodecLogged = false;
-      const sizes = msg.monitorSizes || [];
-      state.remoteMonitorSize = sizes[msg.selectedMonitor || 0] || sizes[0] || null;
-      diag('Sessão aceita pelo parceiro; pedindo a mídia.');
-      state.remotePermissions = msg.permissions || null;
-      wireDataConnection(conn, true);
-      // Avisa o host que pode chamar a mídia agora (evita a corrida em
-      // que a chamada chegava antes deste 'accepted' ser processado).
-      sendData({ type: 'ready-for-media' });
-      if (state.pendingCall) {
-        const queued = state.pendingCall;
-        state.pendingCall = null;
-        clearTimeout(state.pendingCallTimer);
-        activity('Chamada de tela já estava aguardando; respondendo agora.');
-        answerCall(queued);
+      fail(plan.message);
+    }, plan.timeoutMs);
+  };
+
+  const startAttempt = (number) => {
+    const conn = state.peer.connect(lib.peerIdForCode(code), { reliable: true });
+    const attempt = { conn, number, stage: 'channel', timer: null, settled: false };
+    current = attempt;
+    state.dataConn = conn;
+    activity('[conexão +' + elapsed() + '] Tentativa ' + number +
+      ': pedido enviado ao parceiro, abrindo o canal de dados (ICE/relay)…');
+    armStage(attempt, 'channel');
+    conn.on('iceStateChanged', (iceState) => {
+      if (current === attempt) {
+        activity('[conexão +' + elapsed() + '] ICE do canal de dados: ' + iceState + '.');
       }
-      openMouseChannel(conn.peer);
-      populateRemoteMonitors(msg.monitors || [], msg.selectedMonitor || 0);
-      showSessionUi('viewer');
-      addRecent(code);
-      $('connect-status').textContent = 'Conectado a ' + lib.formatCode(code) + '.';
-      activity('Conectado ao computador ' + lib.formatCode(code) + '.');
-      return;
-    }
-    if (msg.type === 'rejected') {
-      clearTimeout(timeout);
-      finishConnecting();
-      const waitSec = Math.ceil((msg.retryAfterMs || 0) / 1000);
-      const attemptInfo = (msg.failures && msg.maxAttempts)
-        ? ' (tentativa ' + msg.failures + ' de ' + msg.maxAttempts + ')'
-        : '';
-      const reasons = {
-        'wrong-password': 'Senha incorreta' + attemptInfo + '. Confira a senha e tente de novo.',
-        declined: 'O parceiro recusou o acesso.',
-        timeout: 'O parceiro não respondeu a tempo.',
-        busy: 'O parceiro já está em outra sessão.',
-        locked: 'Muitas senhas incorretas' + attemptInfo +
-          '. Aguarde ' + waitSec + ' segundos e tente de novo com a senha certa.',
-        'capture-failed': 'O parceiro não conseguiu compartilhar a tela.',
-        'unattended-unavailable': 'Acesso automático desligado ou sem senha naquele computador. Use a senha de sessão ou peça para o dono ligar o acesso automático lá.'
-      };
-      $('connect-status').textContent = reasons[msg.reason] || 'Conexão recusada.';
-      endSession(false);
-    }
-  });
-  conn.on('error', () => {
-    clearTimeout(timeout);
-    finishConnecting();
-    $('connect-status').textContent = 'Falha de conexão com o parceiro.';
-    endSession(false);
-  });
+    });
+    conn.on('open', () => {
+      if (current !== attempt || attempt.settled) return;
+      activity('[conexão +' + elapsed() + '] Canal de dados aberto; enviando o pedido de acesso.');
+      armStage(attempt, 'challenge');
+      conn.send({ type: 'hello', fromCode: identity.code, mode, attemptId });
+    });
+    conn.on('data', (msg) => {
+      if (current !== attempt || attempt.settled) return;
+      if (!msg || typeof msg.type !== 'string') return;
+      if (msg.type === 'challenge') {
+        if (authSent) return; // desafio repetido do mesmo pedido
+        authSent = true;
+        activity('[conexão +' + elapsed() + '] Parceiro respondeu; enviando a prova da senha.');
+        if (mode === 'session') {
+          // Só a prova com hash trafega; a senha de sessão não é enviada.
+          conn.send({ type: 'auth', attemptId, proof: lib.sessionProof(msg.nonce, password) });
+        } else {
+          // A senha de acesso automático vai somente pelo canal de
+          // dados criptografado e é conferida contra o hash lá.
+          conn.send({ type: 'auth', attemptId, secret: password });
+        }
+        armStage(attempt, 'consent');
+        return;
+      }
+      if (msg.type === 'accepted') {
+        attempt.settled = true;
+        clearTimeout(attempt.timer);
+        finishConnecting();
+        state.role = 'viewer';
+        state.sessionStartedAt = Date.now();
+        state.diagCodecLogged = false;
+        const sizes = msg.monitorSizes || [];
+        state.remoteMonitorSize = sizes[msg.selectedMonitor || 0] || sizes[0] || null;
+        diag('Sessão aceita pelo parceiro; pedindo a mídia.');
+        state.remotePermissions = msg.permissions || null;
+        wireDataConnection(conn, true);
+        // Avisa o host que pode chamar a mídia agora (evita a corrida
+        // em que a chamada chegava antes deste 'accepted').
+        sendData({ type: 'ready-for-media' });
+        if (state.pendingCall) {
+          const queued = state.pendingCall;
+          state.pendingCall = null;
+          clearTimeout(state.pendingCallTimer);
+          activity('Chamada de tela já estava aguardando; respondendo agora.');
+          answerCall(queued);
+        }
+        openMouseChannel(conn.peer);
+        populateRemoteMonitors(msg.monitors || [], msg.selectedMonitor || 0);
+        showSessionUi('viewer');
+        addRecent(code);
+        $('connect-status').textContent = 'Conectado a ' + lib.formatCode(code) + '.';
+        activity('Conectado ao computador ' + lib.formatCode(code) + '.');
+        return;
+      }
+      if (msg.type === 'rejected') {
+        const waitSec = Math.ceil((msg.retryAfterMs || 0) / 1000);
+        const attemptInfo = (msg.failures && msg.maxAttempts)
+          ? ' (tentativa ' + msg.failures + ' de ' + msg.maxAttempts + ')'
+          : '';
+        const reasons = {
+          'wrong-password': 'Senha incorreta' + attemptInfo + '. Confira a senha e tente de novo.',
+          declined: 'O parceiro recusou o acesso.',
+          timeout: 'O parceiro não aceitou a tempo (pedido expirado na tela dele). Tente de novo e aceite lá.',
+          busy: 'O parceiro já está em outra sessão.',
+          locked: 'Muitas senhas incorretas' + attemptInfo +
+            '. Aguarde ' + waitSec + ' segundos e tente de novo com a senha certa.',
+          'capture-failed': 'O parceiro não conseguiu compartilhar a tela.',
+          'unattended-unavailable': 'Acesso automático desligado ou sem senha naquele computador. Use a senha de sessão ou peça para o dono ligar o acesso automático lá.'
+        };
+        fail(reasons[msg.reason] || 'Conexão recusada pelo parceiro.');
+      }
+    });
+    conn.on('error', (err) => {
+      if (current !== attempt || attempt.settled) return;
+      const kind = (err && (err.type || err.message)) || 'desconhecido';
+      if (attempt.stage === 'channel' && attempt.number < 2) {
+        activity('[conexão +' + elapsed() + '] Erro ao abrir o canal (' +
+          kind + '); tentando de novo…');
+        attempt.settled = true;
+        clearTimeout(attempt.timer);
+        try { conn.close(); } catch (_) {}
+        startAttempt(attempt.number + 1);
+        return;
+      }
+      fail(attempt.stage === 'channel'
+        ? 'Falha ao abrir o canal com o parceiro (ICE/relay: ' + kind +
+          '). Confira se o app está aberto lá e a internet dos dois PCs.'
+        : 'Falha de conexão com o parceiro (' + kind + '). Tente de novo.');
+    });
+    conn.on('close', () => {
+      if (current !== attempt || attempt.settled) return;
+      fail('O parceiro fechou a conexão antes do aceite. Confira se o ' +
+        'app continua aberto lá e tente de novo.');
+    });
+  };
+  startAttempt(1);
 }
 
 function handleIncomingCall(call) {
@@ -1073,6 +1195,8 @@ function cleanupSession(source, endId, alreadyBegun) {
   state.mediaFlowing = false;
   clearInterval(state.consentTimer);
   state.pendingConsent = null;
+  state.pendingIncoming = null;
+  state.connectFail = null;
   $('consent-modal').classList.add('hidden');
   hostPendingMove = null;
   hostInputQueue.length = 0;
