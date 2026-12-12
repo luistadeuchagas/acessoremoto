@@ -389,17 +389,41 @@ assert.strictEqual(lib.incomingCallDecision(
   { role: 'viewer', hasDataConn: true, samePeer: false, connecting: false }), 'reject');
 assert.strictEqual(lib.incomingCallDecision(
   { role: 'host', hasDataConn: true, samePeer: true, connecting: false }), 'reject');
-// Auditoria 1.6.2: sem forçar codec/SDP (funções removidas) e com
-// TURN restaurado — config só-STUN sobrescrevia o padrão do PeerJS e
-// a mídia podia nunca conectar em NAT simétrico/firewall.
+// Auditoria 1.6.2: sem forçar codec/SDP (funções removidas).
 assert.strictEqual(lib.orderVideoCodecs, undefined);
 assert.strictEqual(lib.preferCodecsInSdp, undefined);
-const turnServers = lib.ICE_SERVERS.filter(srv =>
-  JSON.stringify(srv.urls).includes('turn:'));
-assert.ok(turnServers.length >= 1, 'ICE precisa de TURN');
-assert.ok(turnServers.every(srv => srv.username && srv.credential));
-assert.ok(lib.ICE_SERVERS.some(srv =>
-  JSON.stringify(srv.urls).includes('stun:')));
+// 1.6.3: sem config ICE própria — passar `config` substitui o padrão
+// inteiro do PeerJS (STUN + TURN/relay + unified-plan). As opções só
+// apontam o broker; o relay é o padrão da biblioteca.
+assert.strictEqual(lib.ICE_SERVERS, undefined);
+assert.strictEqual(lib.PEERJS_OPTIONS.config, undefined);
+assert.strictEqual(lib.PEERJS_OPTIONS.iceServers, undefined);
+assert.strictEqual(lib.PEERJS_OPTIONS.host, '0.peerjs.com');
+assert.strictEqual(lib.PEERJS_OPTIONS.secure, true);
+// Conexão por etapas: nada de timeout único de 30s cobrindo o aceite
+// de 60s do host (era o "sem resposta do parceiro" com o pedido vivo).
+const ch1 = lib.connectStagePlan('channel', 'session', 1);
+assert.strictEqual(ch1.retry, true);
+const ch2 = lib.connectStagePlan('channel', 'session', 2);
+assert.strictEqual(ch2.retry, false);
+assert.ok(ch2.timeoutMs >= 45000);
+assert.ok(/ICE\/relay/.test(ch2.message));
+assert.ok(lib.connectStagePlan('challenge', 'session', 1).timeoutMs >= 15000);
+const consentPlan = lib.connectStagePlan('consent', 'session', 1);
+assert.ok(consentPlan.timeoutMs > 60000,
+  'visualizador espera mais que os 60s de aceite do host');
+assert.ok(/aceitou|aceite/.test(consentPlan.message));
+assert.ok(lib.connectStagePlan('consent', 'unattended', 1).timeoutMs >= 30000);
+// Mensagens de cada etapa são distintas (nada de genérico único).
+const stageMessages = [ch2.message,
+  lib.connectStagePlan('challenge', 'session', 1).message,
+  consentPlan.message];
+assert.strictEqual(new Set(stageMessages).size, 3);
+assert.ok(stageMessages.every(m => !/Sem resposta do parceiro/.test(m)));
+// Código a partir do peer ID (log do host).
+assert.strictEqual(lib.codeFromPeerId(lib.peerIdForCode('123456789')), '123456789');
+assert.strictEqual(lib.codeFromPeerId('outra-coisa'), null);
+assert.strictEqual(lib.codeFromPeerId(null), null);
 // Sender: nenhum parâmetro antes de a mídia fluir de verdade.
 const prof720 = lib.ADAPTIVE_LADDER[3];
 assert.strictEqual(lib.senderQualityPlan(
