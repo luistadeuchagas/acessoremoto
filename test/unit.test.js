@@ -376,3 +376,59 @@ assert.strictEqual(endCoord.beginRemote('e3'), true);
 assert.strictEqual(endCoord.finish(), true);
 
 console.log('Todos os testes passaram.');
+
+// ---- Correção da tela escura (1.6.1) ----
+// Corrida accepted x chamada: chamada antes do aceite é guardada, não fechada.
+assert.strictEqual(lib.incomingCallDecision(
+  { role: null, hasDataConn: true, samePeer: true, connecting: true }), 'queue');
+assert.strictEqual(lib.incomingCallDecision(
+  { role: 'viewer', hasDataConn: true, samePeer: true, connecting: false }), 'answer');
+assert.strictEqual(lib.incomingCallDecision(
+  { role: null, hasDataConn: false, samePeer: false, connecting: false }), 'reject');
+assert.strictEqual(lib.incomingCallDecision(
+  { role: 'viewer', hasDataConn: true, samePeer: false, connecting: false }), 'reject');
+assert.strictEqual(lib.incomingCallDecision(
+  { role: 'host', hasDataConn: true, samePeer: true, connecting: false }), 'reject');
+// Codecs seguros: H264, VP8, VP9 por último, RTX colado no seu codec.
+const capsFixture = [
+  { mimeType: 'video/VP8' }, { mimeType: 'video/rtx' },
+  { mimeType: 'video/VP9' }, { mimeType: 'video/rtx' },
+  { mimeType: 'video/H264' }, { mimeType: 'video/rtx' },
+  { mimeType: 'video/red' }, { mimeType: 'video/ulpfec' }
+];
+assert.deepStrictEqual(
+  lib.orderVideoCodecs(capsFixture).map(c => c.mimeType),
+  ['video/H264', 'video/rtx', 'video/VP8', 'video/rtx',
+   'video/VP9', 'video/rtx', 'video/red', 'video/ulpfec']);
+// SDP: payloads reordenados na mesma ordem, RTX após o codec associado.
+const sdpFixture = [
+  'v=0', 'm=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99 102 103 104 105',
+  'a=rtpmap:96 VP8/90000', 'a=rtpmap:97 rtx/90000', 'a=fmtp:97 apt=96',
+  'a=rtpmap:98 VP9/90000', 'a=rtpmap:99 rtx/90000', 'a=fmtp:99 apt=98',
+  'a=rtpmap:102 H264/90000', 'a=rtpmap:103 rtx/90000', 'a=fmtp:103 apt=102',
+  'a=rtpmap:104 red/90000', 'a=rtpmap:105 ulpfec/90000'
+].join('\r\n');
+assert.ok(lib.preferCodecsInSdp(sdpFixture)
+  .includes('m=video 9 UDP/TLS/RTP/SAVPF 102 103 96 97 98 99 104 105'));
+assert.strictEqual(lib.preferCodecsInSdp('sem video'), 'sem video');
+// Vigia de mídia: sem frames pede recuperação, com limite.
+assert.strictEqual(lib.mediaWatchdogDecision(
+  { elapsedMs: 1000, framesDecoded: 0, videoWidth: 0, retries: 0 }), 'wait');
+assert.strictEqual(lib.mediaWatchdogDecision(
+  { elapsedMs: 7000, framesDecoded: 0, videoWidth: 0, retries: 0 }), 'restart');
+assert.strictEqual(lib.mediaWatchdogDecision(
+  { elapsedMs: 7000, framesDecoded: 0, videoWidth: 0, retries: 2 }), 'give-up');
+assert.strictEqual(lib.mediaWatchdogDecision(
+  { elapsedMs: 7000, framesDecoded: 120, videoWidth: 1280, retries: 0 }), 'ok');
+// UI honesta: só "live" com dados abertos E mídia fluindo.
+assert.strictEqual(lib.sessionUiState({ hasSession: false }), 'idle');
+assert.strictEqual(lib.sessionUiState(
+  { hasSession: true, dataOpen: true, mediaFlowing: false }), 'connecting');
+assert.strictEqual(lib.sessionUiState(
+  { hasSession: true, dataOpen: true, mediaFlowing: true }), 'live');
+assert.strictEqual(lib.sessionUiState(
+  { hasSession: true, dataOpen: true, mediaFlowing: false, mediaFailed: true }),
+  'media-failed');
+// Sem frames, o mouse não tem como ser calculado (era o sintoma junto).
+assert.strictEqual(lib.normalizePoint(100, 100,
+  { left: 0, top: 0, width: 1280, height: 720 }, 0, 0), null);
