@@ -44,12 +44,12 @@
   },
   "dependencies": {
     "@nut-tree-fork/nut-js": "^4.2.0",
-    "peerjs": "^1.5.4"
+    "peerjs": "1.5.5"
   },
   "description": "Acesso Remoto ON — controle remoto entre dois computadores com código, senha e aceite visível",
   "devDependencies": {
     "electron": "22.3.27",
-    "electron-builder": "^24.13.3"
+    "electron-builder": "24.13.3"
   },
   "license": "UNLICENSED",
   "main": "main.js",
@@ -60,7 +60,7 @@
     "start": "electron .",
     "test": "node test/unit.test.js"
   },
-  "version": "1.6.1",
+  "version": "1.6.2",
   "engines": {
     "node": ">=16"
   }
