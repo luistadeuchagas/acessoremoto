@@ -196,55 +196,125 @@ assert.strictEqual(lib.normalizeQuality('balanced'), '720p');
 assert.strictEqual(lib.normalizeQuality('qualquer'), 'auto');
 assert.strictEqual(lib.QUALITY_PROFILES['480p'].width, 854);
 assert.strictEqual(lib.QUALITY_PROFILES['480p'].height, 480);
-assert.ok(lib.QUALITY_PROFILES['480p'].maxBitrate <= 1200000);
+assert.ok(lib.QUALITY_PROFILES['480p'].maxBitrate <= 900000);
 assert.strictEqual(lib.QUALITY_PROFILES['720p'].width, 1280);
 assert.strictEqual(lib.QUALITY_PROFILES['720p'].height, 720);
-assert.ok(lib.QUALITY_PROFILES['720p'].maxBitrate <= 2500000);
+assert.ok(lib.QUALITY_PROFILES['720p'].maxBitrate <= 2000000);
 assert.strictEqual(lib.scaleResolutionDownBy(1920, 1080, lib.QUALITY_PROFILES['720p']), 1.5);
 assert.strictEqual(lib.scaleResolutionDownBy(1920, 1080, lib.QUALITY_PROFILES['480p']), 2.25);
 assert.strictEqual(lib.scaleResolutionDownBy(800, 600, lib.QUALITY_PROFILES['720p']), 1);
 
-// Automático começa em 720p e desce rápido na oscilação, sem travar
-let flow = lib.createAdaptiveState('auto');
-assert.strictEqual(lib.ADAPTIVE_LADDER[flow.level].label, '720p');
-let step = lib.adaptiveStep(flow, { lossRatio: 0.08, rttMs: 420 }, 10000);
-assert.strictEqual(step.changed, true);
-assert.strictEqual(step.profile.label, '720p'); // 720p leve antes de cair p/ 480p
-step = lib.adaptiveStep(flow, { lossRatio: 0.2, rttMs: 800 }, 12000);
-assert.strictEqual(step.profile.label, '480p'); // rede muito ruim: desce 2 degraus
-assert.strictEqual(step.profile.fps, 20);
-// Não desce de novo imediatamente (anti-oscilação) nem abaixo do piso
-step = lib.adaptiveStep(flow, { lossRatio: 0.3, rttMs: 900 }, 12500);
-assert.strictEqual(step.changed, false);
+// 1.6.4: começa no piso (480p leve), nunca no teto — começar em
+// 720p30/2,5 Mbps enchia a fila do uplink e o ping explodia.
+let flow = lib.createAdaptiveState('auto', 0);
+assert.strictEqual(flow.level, 0);
+assert.strictEqual(lib.ADAPTIVE_LADDER[flow.level].label, '480p');
+assert.ok(lib.ADAPTIVE_LADDER[0].maxBitrate <= 400000);
+assert.ok(lib.ADAPTIVE_LADDER[3].maxBitrate <= 2000000);
+// Rede boa sustentada sobe um degrau por vez, sem pular para o teto.
+let step;
+for (let t = 0; t <= 4000; t += 500) {
+  step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 50, jitterMs: 5, availableBitrateBps: 8000000 }, t);
+}
+assert.strictEqual(step.level, 1);
+for (let t = 4500; t <= 30000; t += 500) {
+  step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 50, jitterMs: 5, availableBitrateBps: 8000000 }, t);
+}
+assert.strictEqual(step.level, 3); // chegou ao teto só com rede provada
+assert.strictEqual(step.profile.label, '720p');
+// Ping subindo rápido (tendência) corta antes de explodir.
+step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 320, availableBitrateBps: 8000000 }, 30500);
+assert.ok(step.level <= 1, 'tendência de ping desce rápido');
+assert.ok(step.bitrate <= 700000);
+// Crítico volta ao piso na hora, sem esperar anti-oscilação.
+flow = lib.createAdaptiveState('auto', 0);
+flow.level = 3;
+step = lib.adaptiveStep(flow, { lossRatio: 0.25, rttMs: 900 }, 1000);
 assert.strictEqual(step.level, 0);
-// Recuperação gradual: rede boa precisa ser sustentada (histerese)
-for (let i = 0; i < 4; i++) {
-  step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 60, jitterMs: 5 }, 20000 + i * 1000);
-  assert.strictEqual(step.changed, false);
+assert.ok(step.bitrate <= 200000);
+// Bitrate usa no máximo 70% da banda medida (margem p/ mouse/arquivos).
+flow = lib.createAdaptiveState('720p', 0);
+flow.level = 3; flow.bitrate = 2000000;
+step = lib.adaptiveStep(flow, { availableBitrateBps: 1000000, rttMs: 80 }, 10000);
+assert.ok(step.bitrate <= 700000);
+// Subida de bitrate limitada a +25% por amostra; descida é imediata.
+flow = lib.createAdaptiveState('auto', 0);
+step = lib.adaptiveStep(flow, { rttMs: 40, availableBitrateBps: 10000000 }, 500);
+assert.ok(step.bitrate <= 350000 * 1.25);
+// Uma amostra ruim no meio zera a sequência de recuperação.
+flow = lib.createAdaptiveState('auto', 0);
+for (let t = 0; t <= 3000; t += 500) {
+  lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 50, jitterMs: 5, availableBitrateBps: 8000000 }, t);
 }
-step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 60, jitterMs: 5 }, 25000);
-assert.strictEqual(step.changed, true);
-assert.strictEqual(step.level, 1); // sobe um degrau por vez
-// Uma amostra ruim no meio zera a sequência de recuperação
-flow = lib.createAdaptiveState('auto');
-lib.adaptiveStep(flow, { lossRatio: 0.2, rttMs: 800 }, 10000);
-for (let i = 0; i < 4; i++) {
-  lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 60, jitterMs: 5 }, 20000 + i * 1000);
-}
-lib.adaptiveStep(flow, { lossRatio: 0.04, rttMs: 300 }, 24000); // nem boa nem ruim
-step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 60, jitterMs: 5 }, 30000);
-assert.strictEqual(step.changed, false);
-// 480p fixo nunca passa do teto 480p; 720p fixo desce para 480p na crise
-flow = lib.createAdaptiveState('480p');
-assert.strictEqual(flow.level, 1);
-for (let i = 0; i < 10; i++) {
-  step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 40, jitterMs: 2 }, 10000 + i * 9000);
+lib.adaptiveStep(flow, { lossRatio: 0.04, rttMs: 300 }, 3500); // ruim: zera
+step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 50, jitterMs: 5, availableBitrateBps: 8000000 }, 4000);
+assert.strictEqual(step.level, 0);
+// 480p fixo nunca passa do teto 480p; 720p fixo desce para 480p na crise.
+flow = lib.createAdaptiveState('480p', 0);
+for (let t = 0; t <= 60000; t += 500) {
+  step = lib.adaptiveStep(flow, { lossRatio: 0, rttMs: 40, jitterMs: 2, availableBitrateBps: 8000000 }, t);
   assert.ok(step.profile.height <= 480);
 }
-flow = lib.createAdaptiveState('720p');
+assert.strictEqual(step.level, 1);
+flow = lib.createAdaptiveState('720p', 0);
+flow.level = 3;
 step = lib.adaptiveStep(flow, { availableBitrateBps: 500000, rttMs: 500 }, 10000);
-assert.ok(step.bitrate <= 600000); // bitrate acompanha a banda disponível
-assert.ok(step.bitrate >= 300000);
+assert.ok(step.bitrate <= 350000);
+assert.ok(step.bitrate >= 150000);
+
+// Simulação da fila do uplink (o sintoma: tela aparece, trava, ping
+// explode). Com a lógica nova o ping fica estável em uplink fraco e
+// a qualidade sobe sozinha em uplink bom.
+function simulateQueue(uplinkBps, seconds) {
+  const f = lib.createAdaptiveState('auto', 0);
+  let queueBits = 0, maxRtt = 0, last = null;
+  for (let t = 0; t <= seconds * 1000; t += 500) {
+    const rttSample = 40 + (queueBits / uplinkBps) * 1000;
+    const d = lib.adaptiveStep(f, { rttMs: rttSample, availableBitrateBps: uplinkBps }, t);
+    queueBits = Math.max(0, queueBits + (d.bitrate - uplinkBps) * 0.5);
+    maxRtt = Math.max(maxRtt, 40 + (queueBits / uplinkBps) * 1000);
+    last = d;
+  }
+  return { maxRtt, last };
+}
+let sim = simulateQueue(1000000, 20); // uplink fraco de 1 Mbps
+assert.ok(sim.maxRtt < 200, 'ping estável em 1 Mbps: ' + sim.maxRtt);
+assert.strictEqual(sim.last.profile.label, '480p');
+sim = simulateQueue(500000, 20); // uplink muito fraco
+assert.ok(sim.maxRtt < 200, 'ping estável em 500 kbps: ' + sim.maxRtt);
+sim = simulateQueue(10000000, 40); // uplink bom: sobe até 720p30
+assert.ok(sim.maxRtt < 200);
+assert.strictEqual(sim.last.level, 3);
+assert.strictEqual(sim.last.profile.fps, 30);
+
+// ---- Minimizar no PC controlado (1.6.4) ----
+assert.strictEqual(lib.normalizeMinimizeOnConnect(undefined), true);
+assert.strictEqual(lib.normalizeMinimizeOnConnect(true), true);
+assert.strictEqual(lib.normalizeMinimizeOnConnect(false), false);
+assert.strictEqual(lib.hostWindowPlan(
+  { role: 'host', event: 'session-accepted', minimizeOnConnect: true }), 'minimize');
+assert.strictEqual(lib.hostWindowPlan(
+  { role: 'host', event: 'session-accepted', minimizeOnConnect: false }), 'none');
+assert.strictEqual(lib.hostWindowPlan(
+  { role: 'viewer', event: 'session-accepted', minimizeOnConnect: true }), 'none');
+assert.strictEqual(lib.hostWindowPlan(
+  { role: 'host', event: 'session-ended', wasMinimizedByApp: true }), 'restore');
+assert.strictEqual(lib.hostWindowPlan(
+  { role: 'host', event: 'session-ended', wasMinimizedByApp: false }), 'none');
+assert.strictEqual(lib.hostWindowPlan(
+  { role: 'viewer', event: 'session-ended', wasMinimizedByApp: true }), 'none');
+assert.strictEqual(lib.hostWindowPlan(
+  { role: 'host', event: 'option-off', wasMinimizedByApp: true }), 'restore');
+assert.strictEqual(lib.hostWindowPlan(
+  { role: 'host', event: 'option-on', minimizeOnConnect: true }), 'minimize');
+// Limitador de taxa do mouse: 30/s, excedente espera o próximo slot.
+const rate = lib.createRateLimiter(33);
+assert.strictEqual(rate.allow(1000), true);
+assert.strictEqual(rate.allow(1010), false);
+assert.ok(rate.waitMs(1010) > 0 && rate.waitMs(1010) <= 33);
+assert.strictEqual(rate.allow(1033), true);
+rate.reset();
+assert.strictEqual(rate.allow(1034), true);
 
 // ---- Mouse rápido: coalescência e descarte de movimento velho ----
 const coalescer = lib.createMouseCoalescer();
@@ -424,16 +494,26 @@ assert.ok(stageMessages.every(m => !/Sem resposta do parceiro/.test(m)));
 assert.strictEqual(lib.codeFromPeerId(lib.peerIdForCode('123456789')), '123456789');
 assert.strictEqual(lib.codeFromPeerId('outra-coisa'), null);
 assert.strictEqual(lib.codeFromPeerId(null), null);
-// Sender: nenhum parâmetro antes de a mídia fluir de verdade.
+// Sender: sem encodings não aplica (falha no Electron 22); com
+// encodings, o teto baixo entra ANTES dos primeiros frames para o
+// encoder livre não encher a fila do uplink (ping explodindo, 1.6.4).
 const prof720 = lib.ADAPTIVE_LADDER[3];
 assert.strictEqual(lib.senderQualityPlan(
-  { connected: false, framesEncoded: 100, profile: prof720 }), null);
+  { connected: false, framesEncoded: 0, profile: prof720 }), null);
 assert.strictEqual(lib.senderQualityPlan(
   { connected: true, framesEncoded: 0, profile: prof720 }), null);
+const earlyPlan = lib.senderQualityPlan({
+  connected: false, framesEncoded: 0, encodingsReady: true,
+  profile: lib.ADAPTIVE_LADDER[0], sourceWidth: 1280, sourceHeight: 720
+});
+assert.strictEqual(earlyPlan.maxBitrate, 350000);
+assert.strictEqual(earlyPlan.maxFramerate, 15);
+assert.strictEqual(earlyPlan.degradationPreference, 'maintain-framerate');
 assert.deepStrictEqual(lib.senderQualityPlan({
   connected: true, framesEncoded: 50, profile: prof720,
   bitrate: 2000000, sourceWidth: 1280, sourceHeight: 720
-}), { maxBitrate: 2000000, maxFramerate: 30, scaleResolutionDownBy: 1 });
+}), { maxBitrate: 2000000, maxFramerate: 30, scaleResolutionDownBy: 1,
+     degradationPreference: 'maintain-framerate' });
 assert.strictEqual(lib.senderQualityPlan({
   connected: true, framesEncoded: 50,
   profile: lib.ADAPTIVE_LADDER[1], sourceWidth: 1280, sourceHeight: 720
