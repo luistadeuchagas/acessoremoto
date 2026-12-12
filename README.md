@@ -153,7 +153,7 @@ lados. Não há modo oculto nem inicialização silenciosa.
 3. Abra a aba **Actions**: o fluxo **Build Acesso Remoto ON (Windows .exe)**
    roda os testes e gera o executável.
 4. Baixe o artefato **Acesso-Remoto-ON-Windows** — dentro está o
-   **instalador** `Acesso-Remoto-ON-Setup-1.6.3.exe` (não é portátil).
+   **instalador** `Acesso-Remoto-ON-Setup-1.6.4.exe` (não é portátil).
 5. Rode o Setup **nos dois PCs**: assistente de instalação em português
    e **em tema preto**, com escolha da pasta, atalho na área de trabalho
    e no menu Iniciar, instalação por usuário (sem exigir administrador)
@@ -172,7 +172,7 @@ Requer Node.js 20+.
 npm install
 npm test
 npm start
-npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.6.3.exe (instalador NSIS)
+npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.6.4.exe (instalador NSIS)
 ```
 
 ## Como funciona por dentro
@@ -185,15 +185,22 @@ npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.6.3.exe (instalador NSIS)
   dados criptografado do WebRTC e é conferida contra o hash scrypt no
   processo principal do PC acessado.
 - Tela via captura de desktop do Electron (máximo 720p30) com **controle
-  de fluxo adaptativo**: a cada segundo o programa lê as estatísticas
-  reais da conexão (perda de pacotes, latência, jitter, banda disponível,
-  frames descartados) e ajusta resolução/bitrate/fps numa escada
-  480p↔720p — desce rápido quando a internet oscila, para o vídeo não
-  travar, e sobe devagar (com histerese) quando ela melhora. Tetos:
-  **480p** = 854×480, até ~1,2 Mbps; **720p** = 1280×720, até ~2,5 Mbps,
-  30 fps alvo caindo para 20–24 fps em rede ruim mantendo a fluidez.
-  A barra da sessão mostra a qualidade efetiva medida (resolução/fps/
-  bitrate reais), sem número inventado.
+  de fluxo adaptativo**: a transmissão **começa leve** (480p, 15 fps,
+  ~350 kbps) para a navegação responder na hora e o ping ficar estável,
+  e a qualidade só sobe com ping/perda bons sustentados. A cada meio
+  segundo o programa lê as estatísticas reais da conexão (perda de
+  pacotes, latência e sua tendência, jitter, banda disponível, frames
+  descartados) e ajusta resolução/bitrate/fps numa escada 480p↔720p —
+  desce na hora quando o ping sobe, antes de travar. Tetos:
+  **480p** = 854×480, até ~900 kbps; **720p** = 1280×720, até ~2 Mbps.
+  O bitrate usa no máximo 70% da banda medida, deixando margem para
+  mouse, teclado e arquivos no mesmo uplink. A barra da sessão mostra
+  a qualidade efetiva medida (resolução/fps/bitrate reais).
+- **Minimizar no PC controlado:** ao conectar, a janela minimiza neste
+  PC (opção em Permissões, ligada por padrão) — área de trabalho livre
+  e transmissão mais leve. Restaure pela barra de tarefas a qualquer
+  momento; ao encerrar a sessão a janela volta sozinha. Quem conecta
+  nunca minimiza.
 - **Mouse rápido:** movimentos são coalescidos por frame de animação
   (só a posição mais recente, sem fila de eventos velhos) e vão por um
   canal de dados sem ordem, com sequência que descarta movimento
@@ -288,3 +295,28 @@ meio do pedido e culpava o parceiro. Correções:
   aguardando aceite, aceite enviado — uma foto do log mostra onde
   parou. Pedido cancelado pelo visualizador fecha o modal de aceite
   no host, sem sessão fantasma.
+
+## Correção 1.6.4 — tela aparecia, travava e o ping explodia
+
+No teste da 1.6.3 a tela do parceiro passou a aparecer, mas travava
+logo em seguida, sem dar para navegar, com o ping explodindo. Causa
+reproduzida em simulação da fila do uplink: a sessão começava no teto
+(720p30, 2,5 Mbps) e o limite do encoder só era aplicado depois dos
+primeiros frames — nos primeiros segundos o vídeo livre enchia a fila
+do uplink/relay (ping de segundos num uplink de 1 Mbps) e a fila
+demorava a drenar. Correções:
+
+- **Começa leve e sobe devagar:** primeiro degrau 480p/15 fps/350 kbps
+  com o teto aplicado assim que a chamada nasce; qualidade sobe um
+  degrau por vez só com rede boa sustentada, tetos menores
+  (480p ~900 kbps, 720p ~2 Mbps) e bitrate a no máximo 70% da banda
+  medida, com subida limitada a +25% por amostra.
+- **Corta antes de travar:** ping subindo rápido (fila enchendo),
+  perda ou jitter cortam bitrate/fps na hora; ping/perda críticos
+  voltam ao mínimo imediatamente. Amostragem a cada 500 ms.
+- **Mouse limitado a 30 envios/s** (coalescido, sem fila) e
+  **transferência de arquivos sem competir com o vídeo** (buffer do
+  canal de 8 MB para 256 KB): arquivo continua em segundo plano, sem
+  encher a fila do uplink.
+- **Minimizar no PC controlado** ao conectar (Permissões, ligado por
+  padrão), restaurando ao encerrar a sessão.
