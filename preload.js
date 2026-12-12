@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('remoteApi', {
   connectionLogList: () => ipcRenderer.invoke('connection-log-list'),
   connectionLogAdd: (entry) => ipcRenderer.invoke('connection-log-add', entry),
   notifySession: (info) => ipcRenderer.invoke('notify-session', info),
+  sessionWindow: (action) => ipcRenderer.invoke('session-window', action),
   restartComputer: () => ipcRenderer.invoke('restart-computer'),
   fileFolderInfo: () => ipcRenderer.invoke('file-folder-info'),
   fileFolderChoose: () => ipcRenderer.invoke('file-folder-choose'),
