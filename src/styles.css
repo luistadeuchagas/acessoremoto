@@ -93,6 +93,12 @@ body {
 .video-wrap video { width: 100%; height: 100%; object-fit: contain; display: block; }
 .video-placeholder {
   position: absolute; inset: 0; display: grid; place-items: center; color: #9fb0c7;
+  pointer-events: none; /* nunca intercepta o mouse sobre o vídeo */
+}
+.local-preview {
+  position: absolute; right: 12px; bottom: 12px; width: 220px; aspect-ratio: 16 / 9;
+  object-fit: contain; background: #000; border: 1px solid #33465f;
+  border-radius: 10px; z-index: 4;
 }
 .session-bottom {
   display: grid; grid-template-columns: 1fr 1fr; gap: 18px;
