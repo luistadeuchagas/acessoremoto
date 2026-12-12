@@ -153,7 +153,7 @@ lados. Não há modo oculto nem inicialização silenciosa.
 3. Abra a aba **Actions**: o fluxo **Build Acesso Remoto ON (Windows .exe)**
    roda os testes e gera o executável.
 4. Baixe o artefato **Acesso-Remoto-ON-Windows** — dentro está o
-   **instalador** `Acesso-Remoto-ON-Setup-1.6.2.exe` (não é portátil).
+   **instalador** `Acesso-Remoto-ON-Setup-1.6.3.exe` (não é portátil).
 5. Rode o Setup **nos dois PCs**: assistente de instalação em português
    e **em tema preto**, com escolha da pasta, atalho na área de trabalho
    e no menu Iniciar, instalação por usuário (sem exigir administrador)
@@ -172,7 +172,7 @@ Requer Node.js 20+.
 npm install
 npm test
 npm start
-npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.6.2.exe (instalador NSIS)
+npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.6.3.exe (instalador NSIS)
 ```
 
 ## Como funciona por dentro
@@ -264,3 +264,27 @@ auditado da v1.0.0 até a versão atual e simplificado:
   no canto da aba Tela remota prova se a captura está viva.
 - Janela sem throttling de fundo, para captura/timers não pausarem
   com a janela coberta ou minimizada no PC controlado.
+
+## Correção 1.6.3 — "sem resposta do parceiro"
+
+No teste da 1.6.2 a conexão passou a cair no genérico "sem resposta
+do parceiro". A causa estava no prazo: um timeout único de 30s
+cobria abrir o canal, conferir a senha **e** o aceite — mas o PC
+controlado dá 60s para o dono aceitar. Canal lento (relay/TURN) +
+aceite normal estourava os 30s, o visualizador fechava a conexão no
+meio do pedido e culpava o parceiro. Correções:
+
+- **Conexão por etapas**, cada uma com prazo e mensagem próprios:
+  abrir o canal (20s + nova tentativa de 45s, ICE novo), resposta
+  ao pedido (15s), aceite (75s, mais que os 60s do host) e acesso
+  automático (30s). O erro diz a etapa real: código offline, canal
+  ICE/relay que não abriu, parceiro que não respondeu ou aceite que
+  expirou — nada de mensagem genérica.
+- **Config padrão do PeerJS sem sobrescrever:** o app não passa mais
+  `config`/`iceServers` próprios; vale o padrão da biblioteca
+  (STUN + TURN/relay + unified-plan), que é o caminho provado.
+- **Registro detalhado na Atividade dos dois lados:** pedido
+  enviado/recebido, ICE do canal, canal aberto, senha conferida,
+  aguardando aceite, aceite enviado — uma foto do log mostra onde
+  parou. Pedido cancelado pelo visualizador fecha o modal de aceite
+  no host, sem sessão fantasma.
