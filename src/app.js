@@ -114,6 +114,13 @@ const state = {
   flowTimer: null,
   lastFlowStats: null,
   appliedFlowKey: '',
+  pendingCall: null, // chamada de mídia que chegou antes do 'accepted'
+  pendingCallTimer: null,
+  mediaReadyTimer: null, // host aguardando o visualizador ficar pronto
+  mediaRestarting: false,
+  mediaRetries: 0,
+  mediaStartedAt: 0,
+  mediaFlowing: false,
   endCoordinator: lib.createSessionEndCoordinator(),
   endAckResolve: null,
   endAckTimer: null
@@ -306,18 +313,44 @@ async function resolveConsent(accepted, reason) {
 async function captureMonitor(index) {
   const monitor = state.monitors[index] || state.monitors[0];
   if (!monitor) throw new Error('Nenhum monitor encontrado para compartilhar.');
-  const stream = await navigator.mediaDevices.getUserMedia({
+  const grab = (capped) => navigator.mediaDevices.getUserMedia({
     audio: false,
     video: {
-      mandatory: {
+      mandatory: Object.assign({
         chromeMediaSource: 'desktop',
-        chromeMediaSourceId: monitor.sourceId,
+        chromeMediaSourceId: monitor.sourceId
+      }, capped ? {
         maxWidth: CAPTURE_MAX.width,
         maxHeight: CAPTURE_MAX.height,
         maxFrameRate: CAPTURE_MAX.fps
-      }
+      } : {})
     }
   });
+  let stream = await grab(true);
+  let track = stream.getVideoTracks()[0];
+  // Track muda/encerrada = tela preta no outro lado. Espera um instante
+  // (a captura desktop pode nascer 'muted') e, se continuar assim,
+  // tenta de novo sem o teto de resolução.
+  if (!track || track.readyState !== 'live' || track.muted) {
+    await new Promise(r => setTimeout(r, 800));
+    if (!track || track.readyState !== 'live' || track.muted) {
+      activity('Captura de tela veio muda; tentando de novo sem limite de resolução.');
+      stream.getTracks().forEach(t => t.stop());
+      stream = await grab(false);
+      track = stream.getVideoTracks()[0];
+    }
+  }
+  if (!track || track.readyState !== 'live') {
+    stream.getTracks().forEach(t => t.stop());
+    throw new Error('A captura da tela não iniciou (track encerrada).');
+  }
+  try { track.contentHint = 'detail'; } catch (_) {}
+  track.onended = () => {
+    if (state.role === 'host') {
+      activity('A captura da tela foi encerrada pelo sistema.');
+      toast('A captura da tela foi encerrada pelo sistema.');
+    }
+  };
   state.selectedMonitorIndex = index;
   state.hostBounds = monitor.bounds;
   state.hostScale = monitor.scaleFactor || 1;
@@ -352,14 +385,13 @@ async function acceptSession(conn, remoteCode, mode) {
     }
   });
 
-  const call = state.peer.call(conn.peer, state.localStream, {
-    metadata: { fromCode: identity.code }
-  });
-  state.mediaConn = call;
-  preferEfficientCodecs(call);
+  // Não chama a mídia no mesmo instante do 'accepted': são canais
+  // diferentes e a chamada podia chegar antes de o visualizador estar
+  // pronto, sendo fechada lá (tela escura). Espera o 'ready-for-media'
+  // dele, com prazo de segurança para versões antigas.
   resetAdaptiveFlow();
-  applySenderQuality(call);
-  startAdaptiveFlow();
+  clearTimeout(state.mediaReadyTimer);
+  state.mediaReadyTimer = setTimeout(() => startHostCall(), 2500);
 
   showSessionUi('host');
   if (api) {
@@ -372,22 +404,57 @@ async function acceptSession(conn, remoteCode, mode) {
   toast('Sessão remota ativa com ' + lib.formatCode(remoteCode) + '.');
 }
 
-// Codec eficiente primeiro (VP9, depois H264, depois VP8), só entre os
-// que o Electron 22 realmente oferece — sem forçar codec inexistente.
-function preferEfficientCodecs(call) {
+// Inicia (ou reinicia) a chamada de mídia do host para o visualizador.
+function startHostCall() {
+  if (state.role !== 'host' || !state.dataConn || !state.localStream) return;
+  clearTimeout(state.mediaReadyTimer);
+  if (state.mediaConn) {
+    state.mediaRestarting = true;
+    try { state.mediaConn.close(); } catch (_) {}
+    state.mediaConn = null;
+    state.mediaRestarting = false;
+  }
+  const call = state.peer.call(state.dataConn.peer, state.localStream, {
+    metadata: { fromCode: identity.code },
+    // Ordem segura já na oferta: H264, VP8, VP9 por último.
+    sdpTransform: (sdp) => lib.preferCodecsInSdp(sdp)
+  });
+  state.mediaConn = call;
+  preferSafeCodecs(call);
+  state.appliedFlowKey = '';
+  applySenderQuality(call);
+  const pc = call.peerConnection;
+  if (pc) {
+    pc.addEventListener('connectionstatechange', () => {
+      if (pc.connectionState === 'connected') {
+        state.appliedFlowKey = '';
+        applySenderQuality(call);
+        activity('Canal de mídia conectado; enviando a tela.');
+      } else if (pc.connectionState === 'failed' && state.role === 'host') {
+        activity('Canal de mídia falhou; tentando nova chamada.');
+        setTimeout(() => startHostCall(), 800);
+      }
+    });
+  }
+  call.on('close', () => {
+    if (state.role === 'host' && !state.mediaRestarting && state.mediaConn === call) {
+      activity('Chamada de mídia fechou; tentando reconectar a tela.');
+      setTimeout(() => startHostCall(), 800);
+    }
+  });
+  startAdaptiveFlow();
+}
+
+// Codecs seguros para captura de tela: H264 primeiro, VP8 depois, VP9
+// por último, cada RTX colado no seu codec (a ordem antiga, VP9
+// primeiro com RTX separado, era inválida e podia gerar tela preta).
+function preferSafeCodecs(call) {
   try {
     const pc = call && call.peerConnection;
     if (!pc || !window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return;
     const caps = RTCRtpReceiver.getCapabilities('video');
     if (!caps || !caps.codecs) return;
-    const rank = (codec) => {
-      const mime = String(codec.mimeType || '').toLowerCase();
-      if (mime === 'video/vp9') return 0;
-      if (mime === 'video/h264') return 1;
-      if (mime === 'video/vp8') return 2;
-      return 3;
-    };
-    const ordered = caps.codecs.slice().sort((a, b) => rank(a) - rank(b));
+    const ordered = lib.orderVideoCodecs(caps.codecs);
     pc.getTransceivers().forEach(transceiver => {
       if (transceiver.sender && transceiver.sender.track &&
           transceiver.sender.track.kind === 'video' &&
@@ -426,6 +493,7 @@ function applySenderQuality(call, decision) {
     try { sender.degradationPreference = 'maintain-framerate'; } catch (_) {}
     const params = sender.getParameters();
     params.encodings = params.encodings && params.encodings.length ? params.encodings : [{}];
+    params.encodings[0].active = true;
     params.encodings[0].maxBitrate = bitrate;
     params.encodings[0].maxFramerate = profile.fps;
     params.encodings[0].scaleResolutionDownBy = scale;
@@ -577,6 +645,16 @@ async function connectToPartner(options) {
       state.role = 'viewer';
       state.remotePermissions = msg.permissions || null;
       wireDataConnection(conn, true);
+      // Avisa o host que pode chamar a mídia agora (evita a corrida em
+      // que a chamada chegava antes deste 'accepted' ser processado).
+      sendData({ type: 'ready-for-media' });
+      if (state.pendingCall) {
+        const queued = state.pendingCall;
+        state.pendingCall = null;
+        clearTimeout(state.pendingCallTimer);
+        activity('Chamada de tela já estava aguardando; respondendo agora.');
+        answerCall(queued);
+      }
       openMouseChannel(conn.peer);
       populateRemoteMonitors(msg.monitors || [], msg.selectedMonitor || 0);
       showSessionUi('viewer');
@@ -615,21 +693,73 @@ async function connectToPartner(options) {
 }
 
 function handleIncomingCall(call) {
-  // Só aceita mídia de quem já passou pelo aceite/senha no canal de dados.
-  if (state.role !== 'viewer' || !state.dataConn || call.peer !== state.dataConn.peer) {
+  // Só aceita mídia de quem já passou pelo aceite/senha no canal de
+  // dados. Se a chamada chegou antes do 'accepted' (corrida entre
+  // canais), guarda e responde quando o aceite chegar — fechar aqui
+  // era a causa da tela escura com o resto da sessão funcionando.
+  const decision = lib.incomingCallDecision({
+    role: state.role,
+    hasDataConn: !!state.dataConn,
+    samePeer: !!state.dataConn && call.peer === state.dataConn.peer,
+    connecting: state.connecting || !!state.dataConn
+  });
+  if (decision === 'reject') {
+    activity('Chamada de tela recusada: sem sessão autorizada deste parceiro.');
     try { call.close(); } catch (_) {}
     return;
   }
+  if (decision === 'queue') {
+    activity('Chamada de tela chegou antes da confirmação; aguardando o aceite.');
+    if (state.pendingCall) { try { state.pendingCall.close(); } catch (_) {} }
+    state.pendingCall = call;
+    clearTimeout(state.pendingCallTimer);
+    state.pendingCallTimer = setTimeout(() => {
+      if (state.pendingCall === call) {
+        state.pendingCall = null;
+        try { call.close(); } catch (_) {}
+        activity('Chamada de tela expirou aguardando a confirmação da sessão.');
+      }
+    }, 15000);
+    return;
+  }
+  answerCall(call);
+}
+
+function answerCall(call) {
   state.mediaConn = call;
-  preferEfficientCodecs(call);
-  call.answer();
+  state.mediaStartedAt = Date.now();
+  state.mediaFlowing = false;
+  preferSafeCodecs(call);
+  call.answer(undefined, {
+    sdpTransform: (sdp) => lib.preferCodecsInSdp(sdp)
+  });
   call.on('stream', (stream) => {
     const video = $('remote-video');
+    video.muted = true; // sem áudio: garante o autoplay
     video.srcObject = stream;
-    $('video-placeholder').classList.add('hidden');
+    const track = stream.getVideoTracks()[0];
+    if (track) {
+      track.onunmute = () => activity('Vídeo da tela remota começou a fluir.');
+      track.onmute = () => activity('Vídeo da tela remota ficou mudo (sem frames).');
+      track.onended = () => activity('Vídeo da tela remota foi encerrado pelo parceiro.');
+    }
+    const playPromise = video.play();
+    if (playPromise) playPromise.catch(err => {
+      activity('O navegador bloqueou a reprodução automática: ' + err.message);
+    });
     startStats();
   });
-  call.on('close', () => { if (state.role) cleanupSession('peer-drop'); });
+  call.on('close', () => {
+    // Fechamento da chamada antiga durante uma recuperação de mídia
+    // (nova chamada já assumiu) não encerra a sessão.
+    if (state.role && state.mediaConn === call) cleanupSession('peer-drop');
+  });
+  const pc = call.peerConnection;
+  if (pc) {
+    pc.addEventListener('connectionstatechange', () => {
+      activity('Canal de mídia: ' + pc.connectionState + '.');
+    });
+  }
 }
 
 // ---------- Canal de dados: controle, chat, arquivos, clipboard ----------
@@ -718,6 +848,22 @@ async function handleDataMessage(msg) {
     queueHostInput(msg.input);
     return;
   }
+  if (msg.type === 'ready-for-media') {
+    if (!state.mediaConn) startHostCall();
+    return;
+  }
+  if (msg.type === 'media-restart-request') {
+    activity('O visualizador está sem imagem; recapturando e chamando de novo.');
+    try {
+      const fresh = await captureMonitor(state.selectedMonitorIndex);
+      if (state.localStream) state.localStream.getTracks().forEach(t => t.stop());
+      state.localStream = fresh;
+    } catch (err) {
+      activity('Falha ao recapturar a tela: ' + err.message);
+    }
+    startHostCall();
+    return;
+  }
   if (msg.type === 'quality') {
     settings.quality = lib.normalizeQuality(msg.quality);
     persistConnectionState();
@@ -785,6 +931,10 @@ function showSessionUi(role) {
     ? 'O computador ' + lib.formatCode(state.remoteCode) + ' está vendo sua tela' +
       (state.mode === 'unattended' ? ' (acesso automático)' : ' (aceite manual)') + '.'
     : 'Você está conectado ao computador ' + lib.formatCode(state.remoteCode) + '.';
+  if (role === 'viewer') {
+    $('video-placeholder').textContent = 'Conectado. Aguardando a imagem da tela do parceiro…';
+    $('video-placeholder').classList.remove('hidden');
+  }
   $('restart-btn').classList.toggle('hidden', role !== 'viewer');
   $('screenshot-btn').classList.toggle('hidden', role !== 'viewer');
   $('remote-monitor-select').disabled = role !== 'viewer';
@@ -852,6 +1002,12 @@ function cleanupSession(source, endId, alreadyBegun) {
   hideFileBrowseStrip();
   clearInterval(state.statsTimer);
   clearInterval(state.flowTimer);
+  clearTimeout(state.pendingCallTimer);
+  clearTimeout(state.mediaReadyTimer);
+  if (state.pendingCall) { try { state.pendingCall.close(); } catch (_) {} }
+  state.pendingCall = null;
+  state.mediaRetries = 0;
+  state.mediaFlowing = false;
   clearInterval(state.consentTimer);
   state.pendingConsent = null;
   $('consent-modal').classList.add('hidden');
@@ -1069,7 +1225,7 @@ function startStats() {
     if (!pc) return;
     try {
       const stats = await pc.getStats();
-      let bitrate = 0, fps = 0, rtt = null, width = 0, height = 0;
+      let bitrate = 0, fps = 0, rtt = null, width = 0, height = 0, framesDecoded = 0;
       stats.forEach(report => {
         if (report.type === 'inbound-rtp' && report.kind === 'video') {
           const now = Date.now();
@@ -1079,6 +1235,7 @@ function startStats() {
           lastBytes = report.bytesReceived || 0;
           lastAt = now;
           fps = report.framesPerSecond || 0;
+          framesDecoded = report.framesDecoded || 0;
           width = report.frameWidth || 0;
           height = report.frameHeight || 0;
         }
@@ -1086,6 +1243,37 @@ function startStats() {
           rtt = Math.round(report.currentRoundTripTime * 1000);
         }
       });
+      // Vigia: conectado sem frames = tela preta. Pede recuperação ao
+      // host e mostra o problema, em vez de fingir que está ao vivo.
+      const videoEl = $('remote-video');
+      const decision = lib.mediaWatchdogDecision({
+        elapsedMs: Date.now() - (state.mediaStartedAt || Date.now()),
+        framesDecoded, videoWidth: videoEl.videoWidth,
+        retries: state.mediaRetries
+      });
+      if (decision === 'ok') {
+        if (!state.mediaFlowing) {
+          state.mediaFlowing = true;
+          state.mediaRetries = 0;
+          $('video-placeholder').classList.add('hidden');
+          setPill('Sessão ativa — tela ao vivo', 'on');
+          activity('Tela do parceiro ao vivo (' + width + '×' + height + ').');
+        }
+      } else if (decision === 'restart') {
+        state.mediaRetries += 1;
+        state.mediaStartedAt = Date.now();
+        $('video-placeholder').textContent =
+          'Sem imagem da tela do parceiro. Tentando recuperar (' + state.mediaRetries + ' de 2)…';
+        $('video-placeholder').classList.remove('hidden');
+        setPill('Conectado, sem imagem — recuperando…', 'wait');
+        activity('Sem frames da tela remota; pedindo nova captura ao parceiro.');
+        sendData({ type: 'media-restart-request' });
+      } else if (decision === 'give-up' && !state.mediaFlowing) {
+        $('video-placeholder').textContent =
+          'Não foi possível receber a imagem da tela do parceiro. Desconecte e conecte de novo; se continuar, confira se o programa está aberto e a tela desbloqueada no outro PC.';
+        $('video-placeholder').classList.remove('hidden');
+        setPill('Conectado, sem imagem', 'off');
+      }
       const qualityLabel = height >= 700 ? '720p' : height >= 430 ? '480p' : '';
       $('session-stats').textContent =
         (qualityLabel ? qualityLabel + ' • ' : '') +
