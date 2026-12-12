@@ -258,22 +258,65 @@
   }
 
 
-  // ---- Servidores ICE (STUN + TURN) ----
-  // AUDITORIA 1.6.2: desde a v1.0.0 o app passava uma config ICE própria
-  // só com STUN, sobrescrevendo o padrão do PeerJS que inclui TURN.
-  // Sem TURN, em NAT simétrico/firewall a mídia (PC separado do canal de
-  // dados) pode nunca conectar: sessão "conectada", tela preta. Os TURN
-  // abaixo são os públicos padrão do PeerJS (credencial pública da
-  // biblioteca, não é segredo do usuário).
-  var ICE_SERVERS = [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    {
-      urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'],
-      username: 'peerjs',
-      credential: 'peerjsp'
+  // ---- PeerJS: usar o padrão da biblioteca, sem sobrescrever ----
+  // 1.6.3: NÃO passar `config`/`iceServers` próprios. Passar config
+  // substitui o padrão inteiro do PeerJS (STUN + TURN públicos +
+  // sdpSemantics unified-plan). A config manual da 1.6.2 tinha o TURN
+  // no formato certo, mas qualquer divergência futura derrubaria o
+  // relay em silêncio; o padrão da biblioteca é o caminho provado.
+  var PEERJS_OPTIONS = {
+    host: '0.peerjs.com',
+    port: 443,
+    path: '/',
+    secure: true
+    // sem `config`: vale o defaultConfig do PeerJS (com TURN/relay)
+  };
+
+  function codeFromPeerId(peerId) {
+    var m = /^acesso-remoto-on-([1-9]\d{8})$/.exec(String(peerId || ''));
+    return m ? m[1] : null;
+  }
+
+  // ---- Conexão por etapas (correção do "sem resposta do parceiro") ----
+  // Antes havia UM timeout de 30s cobrindo tudo até o aceite, mas o
+  // host dá 60s para o dono aceitar: canal lento (relay/TURN) +
+  // aceite normal estourava os 30s, o visualizador fechava a conexão
+  // e mostrava um genérico "sem resposta". Agora cada etapa tem o
+  // seu prazo, a sua mensagem e registro na Atividade; se o canal de
+  // dados não abrir na 1ª tentativa, tenta uma 2ª (ICE novo) antes
+  // de desistir — ainda sem senha enviada, sem contar tentativa.
+  function connectStagePlan(stage, mode, attempt) {
+    var n = attempt || 1;
+    if (stage === 'channel') {
+      return n < 2
+        ? { timeoutMs: 20000, retry: true,
+            status: 'Abrindo o canal com o parceiro (tentativa 1 de 2)…' }
+        : { timeoutMs: 45000, retry: false,
+            status: 'Abrindo o canal com o parceiro (tentativa 2 de 2)…',
+            message: 'O canal de dados com o parceiro não abriu (ICE/relay ' +
+              'não fechou). Confira se o app está aberto lá, se os dois ' +
+              'PCs têm internet e tente de novo; em rede muito fechada, ' +
+              'teste com os dois na mesma rede.' };
     }
-  ];
+    if (stage === 'challenge') {
+      return { timeoutMs: 15000, retry: false,
+        status: 'Canal aberto. Aguardando a resposta do parceiro…',
+        message: 'O canal abriu, mas o parceiro não respondeu ao pedido ' +
+          'de acesso. Peça para fechar e reabrir o app lá e tente de novo.' };
+    }
+    if (mode === 'unattended') {
+      return { timeoutMs: 30000, retry: false,
+        status: 'Conferindo a senha de acesso automático…',
+        message: 'O parceiro não confirmou o acesso automático a tempo. ' +
+          'Confira se o acesso automático está ligado lá e tente de novo.' };
+    }
+    // 'consent': host aguarda o aceite por 60s; o visualizador espera
+    // mais que isso (aceite + captura da tela) antes de desistir.
+    return { timeoutMs: 75000, retry: false,
+      status: 'Senha conferida. Aguardando o parceiro aceitar na tela dele…',
+      message: 'O parceiro não aceitou o acesso a tempo (o pedido expira ' +
+        'em 60 segundos na tela dele). Tente de novo e aceite lá.' };
+  }
 
   // Plano de parâmetros do sender: só aplicar DEPOIS que a mídia já
   // flui (conectado + frames codificados). setParameters antes da
@@ -419,7 +462,7 @@
   // visualizador ainda não tinha papel 'viewer' — a chamada era fechada
   // e sobrava a tela escura (com videoWidth=0, o mouse também não era
   // enviado). A auditoria 1.6.2 manteve esta fila, mas removeu o
-  // forçamento de codec/SDP e restaurou o TURN (ver ICE_SERVERS).
+  // forçamento de codec/SDP e restaurou o TURN (ver PEERJS_OPTIONS).
   // Decisão sobre uma chamada de mídia que chegou:
   //  'answer' = sessão já aceita deste parceiro;
   //  'queue'  = parceiro com quem estamos conectando (accepted a caminho):
@@ -707,7 +750,9 @@
     adaptiveStep: adaptiveStep,
     scaleResolutionDownBy: scaleResolutionDownBy,
     incomingCallDecision: incomingCallDecision,
-    ICE_SERVERS: ICE_SERVERS,
+    PEERJS_OPTIONS: PEERJS_OPTIONS,
+    codeFromPeerId: codeFromPeerId,
+    connectStagePlan: connectStagePlan,
     senderQualityPlan: senderQualityPlan,
     pointForVideo: pointForVideo,
     mediaWatchdogDecision: mediaWatchdogDecision,
