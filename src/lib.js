@@ -258,6 +258,48 @@
   }
 
 
+  // ---- Servidores ICE (STUN + TURN) ----
+  // AUDITORIA 1.6.2: desde a v1.0.0 o app passava uma config ICE própria
+  // só com STUN, sobrescrevendo o padrão do PeerJS que inclui TURN.
+  // Sem TURN, em NAT simétrico/firewall a mídia (PC separado do canal de
+  // dados) pode nunca conectar: sessão "conectada", tela preta. Os TURN
+  // abaixo são os públicos padrão do PeerJS (credencial pública da
+  // biblioteca, não é segredo do usuário).
+  var ICE_SERVERS = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    {
+      urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'],
+      username: 'peerjs',
+      credential: 'peerjsp'
+    }
+  ];
+
+  // Plano de parâmetros do sender: só aplicar DEPOIS que a mídia já
+  // flui (conectado + frames codificados). setParameters antes da
+  // negociação falha no Electron 22 (encodings ainda vazios) e mexer
+  // em escala/prioridade sem frames só adiciona risco de tela preta.
+  function senderQualityPlan(ctx) {
+    var c = ctx || {};
+    if (!c.connected || !(c.framesEncoded > 0) || !c.profile) return null;
+    return {
+      maxBitrate: c.bitrate || c.profile.maxBitrate,
+      maxFramerate: c.profile.fps,
+      scaleResolutionDownBy: scaleResolutionDownBy(
+        c.sourceWidth, c.sourceHeight, c.profile)
+    };
+  }
+
+  // Ponto do mouse mesmo sem imagem: se o vídeo ainda não tem
+  // dimensões (tela preta), usa o tamanho do monitor remoto informado
+  // no aceite, para o controle não morrer junto com o vídeo.
+  function pointForVideo(clientX, clientY, rect, videoWidth, videoHeight, fallback) {
+    var w = videoWidth || (fallback && fallback.width) || 0;
+    var h = videoHeight || (fallback && fallback.height) || 0;
+    if (!w || !h) return null;
+    return normalizePoint(clientX, clientY, rect, w, h);
+  }
+
   // ---- Qualidade de vídeo e controle de fluxo adaptativo ----
   // Tetos pedidos: 480p (854x480, ~1 Mbps) e 720p (1280x720, ~2,2 Mbps),
   // 30 fps alvo caindo para 20-24 fps em rede ruim para manter a fluidez.
@@ -376,8 +418,8 @@
   // diferentes e a chamada podia chegar ANTES do 'accepted', quando o
   // visualizador ainda não tinha papel 'viewer' — a chamada era fechada
   // e sobrava a tela escura (com videoWidth=0, o mouse também não era
-  // enviado). Além disso, a ordem de codecs da 1.4.0 punha VP9 primeiro
-  // e separava os RTX dos codecs associados.
+  // enviado). A auditoria 1.6.2 manteve esta fila, mas removeu o
+  // forçamento de codec/SDP e restaurou o TURN (ver ICE_SERVERS).
   // Decisão sobre uma chamada de mídia que chegou:
   //  'answer' = sessão já aceita deste parceiro;
   //  'queue'  = parceiro com quem estamos conectando (accepted a caminho):
@@ -391,78 +433,11 @@
     return 'reject';
   }
 
-  // Ordem segura de codecs para captura de tela: H264, depois VP8, VP9
-  // por último (VP9 de captura desktop já gerou tela preta em Chromium
-  // antigo/Electron 22). Cada RTX fica colado no seu codec, como a
-  // especificação do setCodecPreferences exige.
-  function codecRank(mimeType) {
-    var mime = String(mimeType || '').toLowerCase();
-    if (mime === 'video/h264') return 0;
-    if (mime === 'video/vp8') return 1;
-    if (mime === 'video/vp9') return 2;
-    return 3;
-  }
-  function orderVideoCodecs(codecs) {
-    var groups = [];
-    (codecs || []).forEach(function (codec) {
-      var mime = String(codec && codec.mimeType || '').toLowerCase();
-      if (mime === 'video/rtx' && groups.length) {
-        groups[groups.length - 1].push(codec); // RTX do codec anterior
-      } else {
-        groups.push([codec]);
-      }
-    });
-    groups.sort(function (a, b) {
-      return codecRank(a[0] && a[0].mimeType) - codecRank(b[0] && b[0].mimeType);
-    });
-    var out = [];
-    groups.forEach(function (g) { g.forEach(function (c) { out.push(c); }); });
-    return out;
-  }
-
-  // Reordena os payloads da linha m=video do SDP na mesma ordem segura,
-  // mantendo cada RTX (a=fmtp:<pt> apt=<codec>) logo após o seu codec.
-  // Usado via sdpTransform do PeerJS, que vale já na oferta/resposta —
-  // diferente do setCodecPreferences depois da chamada criada.
-  function preferCodecsInSdp(sdp) {
-    try {
-      var lines = String(sdp || '').split(/\r\n|\n/);
-      var mIndex = -1;
-      for (var i = 0; i < lines.length; i++) {
-        if (lines[i].indexOf('m=video ') === 0) { mIndex = i; break; }
-      }
-      if (mIndex < 0) return sdp;
-      var parts = lines[mIndex].split(' ');
-      if (parts.length < 4) return sdp;
-      var payloads = parts.slice(3);
-      var codecOf = {}, aptOf = {};
-      lines.forEach(function (line) {
-        var rtp = /^a=rtpmap:(\d+) ([^/\s]+)/.exec(line);
-        if (rtp) codecOf[rtp[1]] = rtp[2].toLowerCase();
-        var fmtp = /^a=fmtp:(\d+) .*apt=(\d+)/.exec(line);
-        if (fmtp) aptOf[fmtp[1]] = fmtp[2];
-      });
-      var primaries = payloads.filter(function (pt) { return !aptOf[pt]; });
-      primaries.sort(function (a, b) {
-        return codecRank('video/' + (codecOf[a] || '')) -
-               codecRank('video/' + (codecOf[b] || ''));
-      });
-      var ordered = [];
-      primaries.forEach(function (pt) {
-        ordered.push(pt);
-        payloads.forEach(function (other) {
-          if (aptOf[other] === pt) ordered.push(other);
-        });
-      });
-      payloads.forEach(function (pt) {
-        if (ordered.indexOf(pt) < 0) ordered.push(pt);
-      });
-      lines[mIndex] = parts.slice(0, 3).concat(ordered).join(' ');
-      return lines.join('\r\n');
-    } catch (_) {
-      return sdp;
-    }
-  }
+  // AUDITORIA 1.6.2: removidas a reordenação de codecs
+  // (setCodecPreferences) e a reescrita do SDP (sdpTransform) das
+  // versões 1.4.0/1.6.1. Elas forçavam VP9/H264 na frente do VP8
+  // padrão do Chromium; negociação simples, como na v1, é o caminho
+  // provado para captura de tela. Não reintroduzir sem fallback.
 
   // Vigia da mídia no visualizador: sem frames decodificados depois do
   // prazo, pede recuperação ao host (nova captura/chamada) em vez de
@@ -732,8 +707,9 @@
     adaptiveStep: adaptiveStep,
     scaleResolutionDownBy: scaleResolutionDownBy,
     incomingCallDecision: incomingCallDecision,
-    orderVideoCodecs: orderVideoCodecs,
-    preferCodecsInSdp: preferCodecsInSdp,
+    ICE_SERVERS: ICE_SERVERS,
+    senderQualityPlan: senderQualityPlan,
+    pointForVideo: pointForVideo,
     mediaWatchdogDecision: mediaWatchdogDecision,
     sessionUiState: sessionUiState,
     createMouseCoalescer: createMouseCoalescer,
