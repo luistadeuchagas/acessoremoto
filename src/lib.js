@@ -318,18 +318,25 @@
         'em 60 segundos na tela dele). Tente de novo e aceite lá.' };
   }
 
-  // Plano de parâmetros do sender: só aplicar DEPOIS que a mídia já
-  // flui (conectado + frames codificados). setParameters antes da
-  // negociação falha no Electron 22 (encodings ainda vazios) e mexer
-  // em escala/prioridade sem frames só adiciona risco de tela preta.
+  // Plano de parâmetros do sender. 1.6.2 só aplicava depois de
+  // conectado + frames; na 1.6.3 a tela apareceu mas travou com o ping
+  // explodindo: sem teto nos primeiros segundos, o encoder livre em
+  // 720p30 enche a fila do uplink/relay e a navegação morre. Agora o
+  // teto baixo entra assim que os encodings existem (encodingsReady,
+  // conferido no sender real) — setParameters com encodings vazios
+  // continua proibido (falha no Electron 22). degradationPreference
+  // 'maintain-framerate': na dúvida, fluidez antes de resolução.
   function senderQualityPlan(ctx) {
     var c = ctx || {};
-    if (!c.connected || !(c.framesEncoded > 0) || !c.profile) return null;
+    if (!c.profile) return null;
+    var flowing = c.connected && c.framesEncoded > 0;
+    if (!flowing && !c.encodingsReady) return null;
     return {
       maxBitrate: c.bitrate || c.profile.maxBitrate,
       maxFramerate: c.profile.fps,
       scaleResolutionDownBy: scaleResolutionDownBy(
-        c.sourceWidth, c.sourceHeight, c.profile)
+        c.sourceWidth, c.sourceHeight, c.profile),
+      degradationPreference: 'maintain-framerate'
     };
   }
 
@@ -344,19 +351,22 @@
   }
 
   // ---- Qualidade de vídeo e controle de fluxo adaptativo ----
-  // Tetos pedidos: 480p (854x480, ~1 Mbps) e 720p (1280x720, ~2,2 Mbps),
-  // 30 fps alvo caindo para 20-24 fps em rede ruim para manter a fluidez.
+  // 1.6.4 (tela aparecia, travava e o ping explodia): a sessão NÃO
+  // começa mais no teto. Começa no degrau mais leve (480p, poucos fps,
+  // bitrate conservador) e só sobe com ping/perda bons sustentados.
+  // Tetos também menores: o relay e o canal de dados/mouse/arquivos
+  // dividem o mesmo uplink do PC controlado.
   var QUALITY_PROFILES = {
-    '480p': { width: 854, height: 480, fps: 30, maxBitrate: 1200000, targetBitrate: 1000000 },
-    '720p': { width: 1280, height: 720, fps: 30, maxBitrate: 2500000, targetBitrate: 2200000 }
+    '480p': { width: 854, height: 480, fps: 24, maxBitrate: 900000, targetBitrate: 700000 },
+    '720p': { width: 1280, height: 720, fps: 30, maxBitrate: 2000000, targetBitrate: 1600000 }
   };
   // Escada adaptativa (do mais leve ao mais pesado). O Automático sobe e
   // desce por ela; 480p/720p fixos usam a mesma escada até o seu teto.
   var ADAPTIVE_LADDER = [
-    { label: '480p', width: 854, height: 480, fps: 20, maxBitrate: 600000 },
-    { label: '480p', width: 854, height: 480, fps: 30, maxBitrate: 1200000 },
-    { label: '720p', width: 1280, height: 720, fps: 24, maxBitrate: 1600000 },
-    { label: '720p', width: 1280, height: 720, fps: 30, maxBitrate: 2500000 }
+    { label: '480p', width: 854, height: 480, fps: 15, maxBitrate: 350000 },
+    { label: '480p', width: 854, height: 480, fps: 24, maxBitrate: 700000 },
+    { label: '720p', width: 1280, height: 720, fps: 24, maxBitrate: 1200000 },
+    { label: '720p', width: 1280, height: 720, fps: 30, maxBitrate: 2000000 }
   ];
 
   function normalizeQuality(value) {
@@ -371,22 +381,28 @@
     return normalizeQuality(mode) === '480p' ? 1 : ADAPTIVE_LADDER.length - 1;
   }
 
-  function createAdaptiveState(mode) {
-    var cap = qualityCapLevel(mode);
+  function createAdaptiveState(mode, nowMs) {
     return {
       mode: normalizeQuality(mode),
-      // Começa no teto do modo e desce rápido se a rede não aguentar;
-      // subir de volta é gradual (histerese abaixo).
-      level: cap,
+      // Começa SEMPRE no degrau mais leve: primeiro navegação e ping
+      // estáveis; a qualidade sobe sozinha se a rede provar que aguenta.
+      level: 0,
       goodStreak: 0,
-      lastChangeAt: 0,
-      lastSampleAt: 0
+      climbs: 0,
+      lastChangeAt: Number(nowMs) || 0,
+      lastSampleAt: 0,
+      lastRttMs: 0,
+      bitrate: ADAPTIVE_LADDER[0].maxBitrate
     };
   }
 
   // Um passo do controle de fluxo. sample (tudo opcional, medido de
   // verdade via getStats): { lossRatio 0..1, rttMs, jitterMs,
   // availableBitrateBps, droppedRatio 0..1, qualityLimitedByBandwidth }
+  // 1.6.4: limiares mais cedo (cortar ANTES de o ping explodir),
+  // tendência de RTT conta como fila enchendo, descida severa é
+  // imediata e o bitrate usa no máximo 70% da banda medida — o resto
+  // é margem para mouse/teclado/arquivos no mesmo uplink.
   function adaptiveStep(state, sample, nowMs) {
     var now = Number(nowMs) || 0;
     var cap = qualityCapLevel(state.mode);
@@ -399,31 +415,45 @@
     var jitter = Number(s.jitterMs) || 0;
     var dropped = Number(s.droppedRatio) || 0;
     var available = Number(s.availableBitrateBps) || 0;
+    var prevRtt = Number(state.lastRttMs) || 0;
+    // Ping subindo rápido = fila enchendo no uplink, mesmo que o valor
+    // absoluto ainda pareça aceitável.
+    var rttRising = rtt > 180 && prevRtt > 0 && rtt > prevRtt * 1.5 + 50;
 
-    var severe = loss > 0.12 || rtt > 600 || dropped > 0.25 ||
-      (available > 0 && available < current.maxBitrate * 0.45);
-    var bad = severe || loss > 0.05 || rtt > 350 || jitter > 60 ||
-      dropped > 0.10 || !!s.qualityLimitedByBandwidth ||
-      (available > 0 && available < current.maxBitrate * 0.8);
+    var critical = loss > 0.2 || rtt > 800 || dropped > 0.35;
+    var severe = critical || loss > 0.08 || rtt > 450 || rttRising ||
+      dropped > 0.15 ||
+      (available > 0 && available < current.maxBitrate * 0.5);
+    var bad = severe || loss > 0.03 || rtt > 250 || jitter > 40 ||
+      dropped > 0.05 || !!s.qualityLimitedByBandwidth ||
+      (available > 0 && available < current.maxBitrate * 0.9);
     var next = ADAPTIVE_LADDER[Math.min(cap, state.level + 1)];
-    var good = !bad && loss < 0.01 && rtt > 0 && rtt < 180 && jitter < 25 &&
+    var good = !bad && loss < 0.01 && rtt > 0 && rtt < 150 && jitter < 20 &&
       dropped < 0.02 &&
-      (available === 0 || available > next.maxBitrate * 1.25);
+      (available === 0 || available > next.maxBitrate * 1.4);
 
     var changed = false, reason = 'mantém';
-    if (bad && state.level > 0 && now - state.lastChangeAt >= 1500) {
-      // Desce rápido (2 degraus se estiver muito ruim) antes de travar.
-      state.level = Math.max(0, state.level - (severe ? 2 : 1));
+    if (bad && state.level > 0 &&
+        (severe || now - state.lastChangeAt >= 1000)) {
+      // Desce já: crítico volta ao piso, severo desce 2, ruim desce 1.
+      state.level = critical ? 0
+        : Math.max(0, state.level - (severe ? 2 : 1));
       state.goodStreak = 0;
       state.lastChangeAt = now;
       changed = true;
-      reason = severe ? 'rede muito ruim: reduz rápido' : 'rede oscilando: reduz qualidade';
+      reason = critical ? 'ping/perda críticos: volta ao mínimo'
+        : severe ? 'rede muito ruim: reduz rápido'
+        : 'rede oscilando: reduz qualidade';
     } else if (good && state.level < cap) {
       state.goodStreak += 1;
-      // Histerese: só sobe com rede boa sustentada e tempo desde a
-      // última troca, um degrau por vez — sem ficar oscilando.
-      if (state.goodStreak >= 5 && now - state.lastChangeAt >= 8000) {
+      // Histerese: primeira subida é um pouco mais rápida (sair do
+      // piso), as seguintes exigem rede boa sustentada por mais tempo.
+      var needStreak = state.climbs === 0 ? 3 : 6;
+      var needWait = state.climbs === 0 ? 4000 : 10000;
+      if (state.goodStreak >= needStreak &&
+          now - state.lastChangeAt >= needWait) {
         state.level += 1;
+        state.climbs += 1;
         state.goodStreak = 0;
         state.lastChangeAt = now;
         changed = true;
@@ -433,14 +463,22 @@
       state.goodStreak = 0;
     }
     state.lastSampleAt = now;
+    if (rtt > 0) state.lastRttMs = rtt;
     var profile = ADAPTIVE_LADDER[state.level];
-    // Bitrate efetivo acompanha a banda disponível sem passar do teto
-    // do degrau nem cair abaixo de um piso que ainda mantém o vídeo.
+    // Bitrate efetivo: teto do degrau, no máximo 70% da banda medida,
+    // corte extra com ping alto e subida limitada a +25% por amostra
+    // (descida é imediata). Piso baixo para a fila drenar de verdade.
     var bitrate = profile.maxBitrate;
     if (available > 0) {
-      bitrate = Math.round(Math.min(profile.maxBitrate,
-        Math.max(300000, available * 0.85)));
+      bitrate = Math.min(bitrate, Math.max(200000, available * 0.7));
     }
+    if (rtt > 450) bitrate = Math.min(bitrate, profile.maxBitrate * 0.5);
+    else if (rtt > 250) bitrate = Math.min(bitrate, profile.maxBitrate * 0.7);
+    bitrate = Math.round(Math.max(150000, bitrate));
+    if (state.bitrate > 0 && bitrate > state.bitrate * 1.25) {
+      bitrate = Math.round(state.bitrate * 1.25);
+    }
+    state.bitrate = bitrate;
     return {
       level: state.level, profile: profile, bitrate: bitrate,
       changed: changed, reason: reason
@@ -656,6 +694,47 @@
     };
   }
 
+  // ---- Minimizar no PC controlado (1.6.4) ----
+  // Ligado por padrão: só desliga com false explícito nas Permissões.
+  function normalizeMinimizeOnConnect(value) { return value !== false; }
+
+  // Decisão pura da janela. event: 'session-accepted' (host aceitou e
+  // vai compartilhar), 'session-ended' (limpeza), 'option-off' /
+  // 'option-on' (usuário mexeu na permissão durante a sessão).
+  // wasMinimizedByApp: só restaura o que o próprio app minimizou —
+  // nunca traz a janela à frente se quem minimizou foi o usuário, e o
+  // visualizador nunca minimiza.
+  function hostWindowPlan(ctx) {
+    var c = ctx || {};
+    var enabled = normalizeMinimizeOnConnect(c.minimizeOnConnect);
+    if (c.role !== 'host') return 'none';
+    if (c.event === 'session-accepted') return enabled ? 'minimize' : 'none';
+    if (c.event === 'option-on') return enabled ? 'minimize' : 'none';
+    if (c.event === 'session-ended' || c.event === 'option-off') {
+      return c.wasMinimizedByApp ? 'restore' : 'none';
+    }
+    return 'none';
+  }
+
+  // Limitador de taxa simples (mouse): no máximo 1 envio por
+  // intervalo; o excedente é coalescido, não enfileirado.
+  function createRateLimiter(minIntervalMs) {
+    var interval = Math.max(0, Number(minIntervalMs) || 0);
+    var lastAt = -Infinity;
+    return {
+      allow: function (nowMs) {
+        var now = Number(nowMs) || 0;
+        if (now - lastAt >= interval) { lastAt = now; return true; }
+        return false;
+      },
+      waitMs: function (nowMs) {
+        var now = Number(nowMs) || 0;
+        return Math.max(0, interval - (now - lastAt));
+      },
+      reset: function () { lastAt = -Infinity; }
+    };
+  }
+
   // ---- Encerramento sincronizado nos dois PCs ----
   // Ligado por padrão: só fica desligado se o usuário desmarcar (false).
   function normalizeEndBothSides(value) { return value !== false; }
@@ -726,6 +805,9 @@
   }
 
   return {
+    normalizeMinimizeOnConnect: normalizeMinimizeOnConnect,
+    hostWindowPlan: hostWindowPlan,
+    createRateLimiter: createRateLimiter,
     normalizeEndBothSides: normalizeEndBothSides,
     planSessionEnd: planSessionEnd,
     isSessionEndMessage: isSessionEndMessage,
