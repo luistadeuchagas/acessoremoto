@@ -8,10 +8,10 @@ const lib = window.RemoteLib;
 const api = window.remoteApi || null;
 const $ = (id) => document.getElementById(id);
 
-const ICE_SERVERS = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' }
-];
+// STUN + TURN públicos do PeerJS (ver lib.js): sem TURN a mídia pode
+// nunca conectar em NAT simétrico/firewall, mesmo com o canal de
+// dados funcionando — sessão conectada e tela preta.
+const ICE_SERVERS = lib.ICE_SERVERS;
 // Qualidades: Automático adaptativo, 480p e 720p (tetos em lib.js).
 // A captura é feita no máximo em 720p30 — teto maior só gastaria CPU e
 // banda sem melhorar a fluidez; o controle de fluxo reduz daí para baixo.
@@ -121,6 +121,10 @@ const state = {
   mediaRetries: 0,
   mediaStartedAt: 0,
   mediaFlowing: false,
+  hostFramesEncoded: 0,
+  remoteMonitorSize: null,
+  sessionStartedAt: 0,
+  diagCodecLogged: false,
   endCoordinator: lib.createSessionEndCoordinator(),
   endAckResolve: null,
   endAckTimer: null
@@ -139,7 +143,15 @@ function activity(message) {
   li.textContent = new Date().toLocaleTimeString('pt-BR') + ' — ' + message;
   const list = $('activity-log');
   list.prepend(li);
-  while (list.children.length > 12) list.lastChild.remove();
+  while (list.children.length > 40) list.lastChild.remove();
+}
+
+// Diagnóstico da mídia com tempo decorrido da sessão: no próximo
+// teste, a Atividade mostra exatamente em que etapa a tela parou.
+function diag(message) {
+  const elapsed = state.sessionStartedAt
+    ? ' (+' + ((Date.now() - state.sessionStartedAt) / 1000).toFixed(1) + 's)' : '';
+  activity('[mídia' + elapsed + '] ' + message);
 }
 
 function setPill(text, kind) {
@@ -310,6 +322,24 @@ async function resolveConsent(accepted, reason) {
   await acceptSession(pending.conn, pending.remoteCode, 'session');
 }
 
+// Prévia local no PC controlado: prova visual de que a captura está
+// viva e mantém o track sendo consumido mesmo com a janela coberta.
+function attachLocalPreview(stream) {
+  const preview = $('local-preview');
+  if (!preview) return;
+  preview.muted = true;
+  preview.srcObject = stream;
+  preview.classList.remove('hidden');
+  const p = preview.play();
+  if (p) p.catch(() => {});
+}
+function detachLocalPreview() {
+  const preview = $('local-preview');
+  if (!preview) return;
+  preview.srcObject = null;
+  preview.classList.add('hidden');
+}
+
 async function captureMonitor(index) {
   const monitor = state.monitors[index] || state.monitors[0];
   if (!monitor) throw new Error('Nenhum monitor encontrado para compartilhar.');
@@ -344,7 +374,6 @@ async function captureMonitor(index) {
     stream.getTracks().forEach(t => t.stop());
     throw new Error('A captura da tela não iniciou (track encerrada).');
   }
-  try { track.contentHint = 'detail'; } catch (_) {}
   track.onended = () => {
     if (state.role === 'host') {
       activity('A captura da tela foi encerrada pelo sistema.');
@@ -354,10 +383,18 @@ async function captureMonitor(index) {
   state.selectedMonitorIndex = index;
   state.hostBounds = monitor.bounds;
   state.hostScale = monitor.scaleFactor || 1;
+  const ts = track.getSettings ? track.getSettings() : {};
+  diag('Captura iniciada: ' + (ts.width || '?') + '×' + (ts.height || '?') +
+    ' @' + (ts.frameRate || '?') + 'fps, track ' + track.readyState +
+    (track.muted ? ' (muda!)' : '') + ', monitor "' + monitor.name + '".');
+  track.onmute = () => diag('Track de captura ficou muda (sem frames na origem).');
+  track.onunmute = () => diag('Track de captura voltou a fluir.');
+  attachLocalPreview(stream);
   return stream;
 }
 
 async function acceptSession(conn, remoteCode, mode) {
+  state.sessionStartedAt = Date.now();
   try {
     state.localStream = await captureMonitor(state.selectedMonitorIndex);
   } catch (err) {
@@ -367,6 +404,8 @@ async function acceptSession(conn, remoteCode, mode) {
     return;
   }
   state.role = 'host';
+  state.hostFramesEncoded = 0;
+  state.diagCodecLogged = false;
   state.dataConn = conn;
   state.remoteCode = remoteCode;
   state.mode = mode;
@@ -376,6 +415,10 @@ async function acceptSession(conn, remoteCode, mode) {
     type: 'accepted',
     mode,
     monitors: state.monitors.map(m => m.name),
+    monitorSizes: state.monitors.map(m => ({
+      width: m.bounds ? m.bounds.width : 0,
+      height: m.bounds ? m.bounds.height : 0
+    })),
     selectedMonitor: state.selectedMonitorIndex,
     permissions: {
       control: settings.allowControl,
@@ -414,22 +457,25 @@ function startHostCall() {
     state.mediaConn = null;
     state.mediaRestarting = false;
   }
+  // Chamada simples, como na v1: sem sdpTransform e sem forçar codec
+  // (auditoria 1.6.2 — VP8 padrão do Chromium para captura de tela).
   const call = state.peer.call(state.dataConn.peer, state.localStream, {
-    metadata: { fromCode: identity.code },
-    // Ordem segura já na oferta: H264, VP8, VP9 por último.
-    sdpTransform: (sdp) => lib.preferCodecsInSdp(sdp)
+    metadata: { fromCode: identity.code }
   });
   state.mediaConn = call;
-  preferSafeCodecs(call);
   state.appliedFlowKey = '';
-  applySenderQuality(call);
+  diag('Chamada de mídia criada para o visualizador.');
+  call.on('error', (err) => diag('Erro na chamada de mídia: ' + (err && err.message || err)));
   const pc = call.peerConnection;
   if (pc) {
+    pc.addEventListener('iceconnectionstatechange', () => {
+      diag('ICE da mídia (host): ' + pc.iceConnectionState + '.');
+    });
     pc.addEventListener('connectionstatechange', () => {
+      diag('Canal de mídia (host): ' + pc.connectionState + '.');
       if (pc.connectionState === 'connected') {
         state.appliedFlowKey = '';
         applySenderQuality(call);
-        activity('Canal de mídia conectado; enviando a tela.');
       } else if (pc.connectionState === 'failed' && state.role === 'host') {
         activity('Canal de mídia falhou; tentando nova chamada.');
         setTimeout(() => startHostCall(), 800);
@@ -445,26 +491,6 @@ function startHostCall() {
   startAdaptiveFlow();
 }
 
-// Codecs seguros para captura de tela: H264 primeiro, VP8 depois, VP9
-// por último, cada RTX colado no seu codec (a ordem antiga, VP9
-// primeiro com RTX separado, era inválida e podia gerar tela preta).
-function preferSafeCodecs(call) {
-  try {
-    const pc = call && call.peerConnection;
-    if (!pc || !window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return;
-    const caps = RTCRtpReceiver.getCapabilities('video');
-    if (!caps || !caps.codecs) return;
-    const ordered = lib.orderVideoCodecs(caps.codecs);
-    pc.getTransceivers().forEach(transceiver => {
-      if (transceiver.sender && transceiver.sender.track &&
-          transceiver.sender.track.kind === 'video' &&
-          transceiver.setCodecPreferences) {
-        try { transceiver.setCodecPreferences(ordered); } catch (_) {}
-      }
-    });
-  } catch (_) { /* negociação padrão continua valendo */ }
-}
-
 function resetAdaptiveFlow() {
   state.adaptive = lib.createAdaptiveState(settings.quality);
   state.lastFlowStats = null;
@@ -472,6 +498,10 @@ function resetAdaptiveFlow() {
 }
 
 // Aplica o degrau atual da escada adaptativa no sender de vídeo.
+// Auditoria 1.6.2: só depois que a mídia já flui (conectado + frames
+// codificados) e só com campos mínimos (bitrate/fps/escala). Antes
+// disso setParameters falha no Electron 22 e otimização nenhuma pode
+// derrubar a imagem que ainda nem chegou.
 function applySenderQuality(call, decision) {
   const pc = (call || state.mediaConn) && (call || state.mediaConn).peerConnection;
   if (!pc) return;
@@ -481,25 +511,30 @@ function applySenderQuality(call, decision) {
   const bitrate = decision ? decision.bitrate : profile.maxBitrate;
   const track = state.localStream && state.localStream.getVideoTracks()[0];
   const trackSettings = track && track.getSettings ? track.getSettings() : {};
-  const scale = lib.scaleResolutionDownBy(
-    trackSettings.width || CAPTURE_MAX.width,
-    trackSettings.height || CAPTURE_MAX.height, profile);
-  const key = [profile.label, profile.fps, bitrate, scale].join('|');
+  const plan = lib.senderQualityPlan({
+    connected: pc.connectionState === 'connected',
+    framesEncoded: state.hostFramesEncoded,
+    profile,
+    bitrate,
+    sourceWidth: trackSettings.width || CAPTURE_MAX.width,
+    sourceHeight: trackSettings.height || CAPTURE_MAX.height
+  });
+  if (!plan) return;
+  const key = [profile.label, plan.maxFramerate, plan.maxBitrate,
+    plan.scaleResolutionDownBy].join('|');
   if (key === state.appliedFlowKey) return;
   state.appliedFlowKey = key;
   pc.getSenders().forEach(sender => {
     if (!sender.track || sender.track.kind !== 'video') return;
-    // Fluidez primeiro: em aperto, cai resolução/bitrate, não o fps.
-    try { sender.degradationPreference = 'maintain-framerate'; } catch (_) {}
     const params = sender.getParameters();
-    params.encodings = params.encodings && params.encodings.length ? params.encodings : [{}];
-    params.encodings[0].active = true;
-    params.encodings[0].maxBitrate = bitrate;
-    params.encodings[0].maxFramerate = profile.fps;
-    params.encodings[0].scaleResolutionDownBy = scale;
-    try { params.encodings[0].networkPriority = 'high'; } catch (_) {}
-    try { params.encodings[0].priority = 'high'; } catch (_) {}
-    sender.setParameters(params).catch(() => {});
+    if (!params.encodings || !params.encodings.length) return;
+    params.encodings[0].maxBitrate = plan.maxBitrate;
+    params.encodings[0].maxFramerate = plan.maxFramerate;
+    params.encodings[0].scaleResolutionDownBy = plan.scaleResolutionDownBy;
+    sender.setParameters(params).catch(err => {
+      state.appliedFlowKey = '';
+      diag('setParameters recusado: ' + err.message);
+    });
   });
 }
 
@@ -539,6 +574,22 @@ function startAdaptiveFlow() {
         }
       }
       if (outbound) {
+        state.hostFramesEncoded = outbound.framesEncoded || 0;
+        if (!state.diagCodecLogged && outbound.framesEncoded > 0) {
+          state.diagCodecLogged = true;
+          let codecName = '', pairType = '';
+          stats.forEach(report => {
+            if (report.type === 'codec' && report.id === outbound.codecId) {
+              codecName = report.mimeType;
+            }
+            if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+              pairType = report.localCandidateId || '';
+            }
+          });
+          diag('Enviando frames: ' + outbound.framesEncoded + ' codificados, ' +
+            (outbound.frameWidth || '?') + '×' + (outbound.frameHeight || '?') +
+            (codecName ? ', codec ' + codecName : '') + '.');
+        }
         state.lastFlowStats = {
           at: now,
           bytesSent: outbound.bytesSent || 0,
@@ -643,6 +694,11 @@ async function connectToPartner(options) {
       clearTimeout(timeout);
       finishConnecting();
       state.role = 'viewer';
+      state.sessionStartedAt = Date.now();
+      state.diagCodecLogged = false;
+      const sizes = msg.monitorSizes || [];
+      state.remoteMonitorSize = sizes[msg.selectedMonitor || 0] || sizes[0] || null;
+      diag('Sessão aceita pelo parceiro; pedindo a mídia.');
       state.remotePermissions = msg.permissions || null;
       wireDataConnection(conn, true);
       // Avisa o host que pode chamar a mídia agora (evita a corrida em
@@ -729,20 +785,24 @@ function answerCall(call) {
   state.mediaConn = call;
   state.mediaStartedAt = Date.now();
   state.mediaFlowing = false;
-  preferSafeCodecs(call);
-  call.answer(undefined, {
-    sdpTransform: (sdp) => lib.preferCodecsInSdp(sdp)
-  });
+  diag('Chamada de tela recebida; respondendo (negociação simples, sem forçar codec).');
+  call.answer();
+  call.on('error', (err) => diag('Erro na chamada de tela: ' + (err && err.message || err)));
   call.on('stream', (stream) => {
+    diag('Stream remoto recebido (' +
+      stream.getTracks().map(t => t.kind + ':' + t.readyState + (t.muted ? ':mudo' : '')).join(', ') + ').');
     const video = $('remote-video');
     video.muted = true; // sem áudio: garante o autoplay
     video.srcObject = stream;
     const track = stream.getVideoTracks()[0];
     if (track) {
-      track.onunmute = () => activity('Vídeo da tela remota começou a fluir.');
-      track.onmute = () => activity('Vídeo da tela remota ficou mudo (sem frames).');
-      track.onended = () => activity('Vídeo da tela remota foi encerrado pelo parceiro.');
+      track.onunmute = () => diag('Vídeo da tela remota começou a fluir.');
+      track.onmute = () => diag('Vídeo da tela remota ficou mudo (sem frames).');
+      track.onended = () => diag('Vídeo da tela remota foi encerrado pelo parceiro.');
     }
+    video.onloadedmetadata = () => diag(
+      'Metadados do vídeo: ' + video.videoWidth + '×' + video.videoHeight + '.');
+    video.onplaying = () => diag('Vídeo remoto tocando.');
     const playPromise = video.play();
     if (playPromise) playPromise.catch(err => {
       activity('O navegador bloqueou a reprodução automática: ' + err.message);
@@ -756,8 +816,11 @@ function answerCall(call) {
   });
   const pc = call.peerConnection;
   if (pc) {
+    pc.addEventListener('iceconnectionstatechange', () => {
+      diag('ICE da mídia (visualizador): ' + pc.iceConnectionState + '.');
+    });
     pc.addEventListener('connectionstatechange', () => {
-      activity('Canal de mídia: ' + pc.connectionState + '.');
+      diag('Canal de mídia (visualizador): ' + pc.connectionState + '.');
     });
   }
 }
@@ -1019,6 +1082,10 @@ function cleanupSession(source, endId, alreadyBegun) {
   state.lastFlowStats = null;
   state.appliedFlowKey = '';
   hideLocalCursor();
+  detachLocalPreview();
+  state.hostFramesEncoded = 0;
+  state.remoteMonitorSize = null;
+  state.sessionStartedAt = 0;
   if (state.mediaConn) { try { state.mediaConn.close(); } catch (_) {} }
   if (state.dataConn) { try { state.dataConn.close(); } catch (_) {} }
   if (state.localStream) state.localStream.getTracks().forEach(t => t.stop());
@@ -1119,9 +1186,12 @@ async function pumpHostInput() {
 
 function videoPoint(event) {
   const video = $('remote-video');
-  return lib.normalizePoint(
+  // Sem imagem ainda (videoWidth=0), usa o tamanho do monitor remoto
+  // informado no aceite: o mouse não morre junto com o vídeo.
+  return lib.pointForVideo(
     event.clientX, event.clientY,
-    video.getBoundingClientRect(), video.videoWidth, video.videoHeight
+    video.getBoundingClientRect(), video.videoWidth, video.videoHeight,
+    state.remoteMonitorSize
   );
 }
 
@@ -1245,6 +1315,25 @@ function startStats() {
       });
       // Vigia: conectado sem frames = tela preta. Pede recuperação ao
       // host e mostra o problema, em vez de fingir que está ao vivo.
+      if (!state.diagCodecLogged && framesDecoded > 0) {
+        state.diagCodecLogged = true;
+        let codecName = '', localType = '', remoteType = '';
+        const candidates = {};
+        stats.forEach(report => {
+          if (report.type === 'codec') codecName = report.mimeType;
+          if (report.type === 'local-candidate') candidates[report.id] = report.candidateType;
+          if (report.type === 'remote-candidate') candidates[report.id] = report.candidateType;
+        });
+        stats.forEach(report => {
+          if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+            localType = candidates[report.localCandidateId] || '';
+            remoteType = candidates[report.remoteCandidateId] || '';
+          }
+        });
+        diag('Primeiros frames decodificados: ' + framesDecoded + ', ' +
+          width + '×' + height + (codecName ? ', codec ' + codecName : '') +
+          (localType ? ', caminho ' + localType + '→' + remoteType : '') + '.');
+      }
       const videoEl = $('remote-video');
       const decision = lib.mediaWatchdogDecision({
         elapsedMs: Date.now() - (state.mediaStartedAt || Date.now()),
@@ -1266,7 +1355,9 @@ function startStats() {
           'Sem imagem da tela do parceiro. Tentando recuperar (' + state.mediaRetries + ' de 2)…';
         $('video-placeholder').classList.remove('hidden');
         setPill('Conectado, sem imagem — recuperando…', 'wait');
-        activity('Sem frames da tela remota; pedindo nova captura ao parceiro.');
+        diag('Sem frames após 6s (bytes recebidos: ' + lastBytes +
+          ', vídeo ' + videoEl.videoWidth + '×' + videoEl.videoHeight +
+          '); pedindo nova captura ao parceiro.');
         sendData({ type: 'media-restart-request' });
       } else if (decision === 'give-up' && !state.mediaFlowing) {
         $('video-placeholder').textContent =
@@ -2831,7 +2922,7 @@ function initUi() {
   $('confirm-yes').onclick = () => resolveConfirm(true);
   $('confirm-no').onclick = () => resolveConfirm(false);
 
-  wireViewerInput();  wireViewerInput();
+  wireViewerInput();
   renderPeerLists();
   refreshMonitors();
   refreshConnectionLog();
