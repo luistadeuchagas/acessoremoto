@@ -153,7 +153,7 @@ lados. Não há modo oculto nem inicialização silenciosa.
 3. Abra a aba **Actions**: o fluxo **Build Acesso Remoto ON (Windows .exe)**
    roda os testes e gera o executável.
 4. Baixe o artefato **Acesso-Remoto-ON-Windows** — dentro está o
-   **instalador** `Acesso-Remoto-ON-Setup-1.6.0.exe` (não é portátil).
+   **instalador** `Acesso-Remoto-ON-Setup-1.6.1.exe` (não é portátil).
 5. Rode o Setup **nos dois PCs**: assistente de instalação em português
    e **em tema preto**, com escolha da pasta, atalho na área de trabalho
    e no menu Iniciar, instalação por usuário (sem exigir administrador)
@@ -172,7 +172,7 @@ Requer Node.js 20+.
 npm install
 npm test
 npm start
-npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.6.0.exe (instalador NSIS)
+npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.6.1.exe (instalador NSIS)
 ```
 
 ## Como funciona por dentro
@@ -238,3 +238,14 @@ arquivos) continua funcionando.
 - Qualidade e latência dependem do upload de quem compartilha a tela;
   em internet muito fraca o adaptativo mantém o vídeo fluido em 480p,
   mas não cria banda que não existe.
+
+
+## Correção 1.6.1 — tela escura
+
+A chamada de tela podia chegar antes da confirmação da sessão e ser
+fechada, deixando a tela escura (e o mouse sem funcionar, pois sem
+imagem não há como calcular a posição). Agora o visualizador avisa
+quando está pronto, uma chamada adiantada fica guardada até o aceite,
+os codecs seguros (H264/VP8 antes do VP9) valem já na oferta, e se
+não chegarem frames em alguns segundos o programa pede nova captura
+automaticamente e mostra o problema em vez de fingir que está ao vivo.
