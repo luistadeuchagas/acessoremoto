@@ -153,7 +153,7 @@ lados. Não há modo oculto nem inicialização silenciosa.
 3. Abra a aba **Actions**: o fluxo **Build Acesso Remoto ON (Windows .exe)**
    roda os testes e gera o executável.
 4. Baixe o artefato **Acesso-Remoto-ON-Windows** — dentro está o
-   **instalador** `Acesso-Remoto-ON-Setup-1.6.1.exe` (não é portátil).
+   **instalador** `Acesso-Remoto-ON-Setup-1.6.2.exe` (não é portátil).
 5. Rode o Setup **nos dois PCs**: assistente de instalação em português
    e **em tema preto**, com escolha da pasta, atalho na área de trabalho
    e no menu Iniciar, instalação por usuário (sem exigir administrador)
@@ -172,7 +172,7 @@ Requer Node.js 20+.
 npm install
 npm test
 npm start
-npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.6.1.exe (instalador NSIS)
+npm run dist   # gera dist/Acesso-Remoto-ON-Setup-1.6.2.exe (instalador NSIS)
 ```
 
 ## Como funciona por dentro
@@ -226,9 +226,10 @@ arquivos) continua funcionando.
 
 ## Limitações honestas
 
-- **NAT simétrico / redes muito fechadas:** sem um servidor TURN próprio,
-  algumas conexões podem não fechar (o STUN público resolve a maioria dos
-  casos domésticos). Para uso profissional, configure um TURN.
+- **NAT simétrico / redes muito fechadas:** a conexão usa STUN + os
+  servidores TURN públicos padrão do PeerJS como relay de reserva.
+  Redes corporativas muito fechadas ainda podem bloquear; para uso
+  profissional, um TURN próprio é o caminho.
 - **Ctrl+Alt+Del, tela de logon e prompts UAC:** não acessíveis nesta
   versão (exigiriam um serviço do Windows). Por isso essas funções não
   aparecem na interface.
@@ -240,12 +241,26 @@ arquivos) continua funcionando.
   mas não cria banda que não existe.
 
 
-## Correção 1.6.1 — tela escura
+## Correção 1.6.2 — auditoria da tela preta
 
-A chamada de tela podia chegar antes da confirmação da sessão e ser
-fechada, deixando a tela escura (e o mouse sem funcionar, pois sem
-imagem não há como calcular a posição). Agora o visualizador avisa
-quando está pronto, uma chamada adiantada fica guardada até o aceite,
-os codecs seguros (H264/VP8 antes do VP9) valem já na oferta, e se
-não chegarem frames em alguns segundos o programa pede nova captura
-automaticamente e mostra o problema em vez de fingir que está ao vivo.
+A 1.6.1 não resolveu no teste real, então o caminho da tela foi
+auditado da v1.0.0 até a versão atual e simplificado:
+
+- **TURN restaurado:** desde a v1 a configuração ICE própria só tinha
+  STUN e sobrescrevia o padrão do PeerJS (que inclui TURN). Sem relay,
+  em NAT simétrico/firewall o canal de dados pode conectar e a mídia
+  nunca — sessão conectada, tela preta.
+- **Sem forçar codec:** removidos o `sdpTransform` e o
+  `setCodecPreferences` que punham VP9/H264 na frente; volta a
+  negociação simples padrão do Chromium (VP8 primeiro), como na v1.
+- **Adaptativo sem derrubar a mídia:** parâmetros do sender só são
+  aplicados depois que frames reais já fluem, e só com campos mínimos.
+- **Mouse não morre sem imagem:** usa o tamanho do monitor remoto
+  informado no aceite enquanto o vídeo não tem dimensões; o aviso
+  sobre o vídeo não intercepta mais o mouse.
+- **Diagnóstico na Atividade:** cada etapa da mídia (captura, chamada,
+  ICE, stream, primeiros frames, codec e caminho host/srflx/relay) é
+  registrada com o tempo decorrido. No PC controlado, uma prévia local
+  no canto da aba Tela remota prova se a captura está viva.
+- Janela sem throttling de fundo, para captura/timers não pausarem
+  com a janela coberta ou minimizada no PC controlado.
