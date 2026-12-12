@@ -369,6 +369,123 @@
     return Math.max(1, Math.round(scale * 100) / 100);
   }
 
+
+  // ---- Correção da tela escura (1.6.1) ----
+  // Causa reproduzida em simulação: o host enviava 'accepted' pelo canal
+  // de dados e chamava a mídia pela sinalização PeerJS; são canais
+  // diferentes e a chamada podia chegar ANTES do 'accepted', quando o
+  // visualizador ainda não tinha papel 'viewer' — a chamada era fechada
+  // e sobrava a tela escura (com videoWidth=0, o mouse também não era
+  // enviado). Além disso, a ordem de codecs da 1.4.0 punha VP9 primeiro
+  // e separava os RTX dos codecs associados.
+  // Decisão sobre uma chamada de mídia que chegou:
+  //  'answer' = sessão já aceita deste parceiro;
+  //  'queue'  = parceiro com quem estamos conectando (accepted a caminho):
+  //             guardar e responder quando o aceite chegar;
+  //  'reject' = qualquer outro caso (sem sessão autorizada, não atende).
+  function incomingCallDecision(ctx) {
+    var c = ctx || {};
+    if (!c.samePeer || !c.hasDataConn) return 'reject';
+    if (c.role === 'viewer') return 'answer';
+    if (!c.role && c.connecting) return 'queue';
+    return 'reject';
+  }
+
+  // Ordem segura de codecs para captura de tela: H264, depois VP8, VP9
+  // por último (VP9 de captura desktop já gerou tela preta em Chromium
+  // antigo/Electron 22). Cada RTX fica colado no seu codec, como a
+  // especificação do setCodecPreferences exige.
+  function codecRank(mimeType) {
+    var mime = String(mimeType || '').toLowerCase();
+    if (mime === 'video/h264') return 0;
+    if (mime === 'video/vp8') return 1;
+    if (mime === 'video/vp9') return 2;
+    return 3;
+  }
+  function orderVideoCodecs(codecs) {
+    var groups = [];
+    (codecs || []).forEach(function (codec) {
+      var mime = String(codec && codec.mimeType || '').toLowerCase();
+      if (mime === 'video/rtx' && groups.length) {
+        groups[groups.length - 1].push(codec); // RTX do codec anterior
+      } else {
+        groups.push([codec]);
+      }
+    });
+    groups.sort(function (a, b) {
+      return codecRank(a[0] && a[0].mimeType) - codecRank(b[0] && b[0].mimeType);
+    });
+    var out = [];
+    groups.forEach(function (g) { g.forEach(function (c) { out.push(c); }); });
+    return out;
+  }
+
+  // Reordena os payloads da linha m=video do SDP na mesma ordem segura,
+  // mantendo cada RTX (a=fmtp:<pt> apt=<codec>) logo após o seu codec.
+  // Usado via sdpTransform do PeerJS, que vale já na oferta/resposta —
+  // diferente do setCodecPreferences depois da chamada criada.
+  function preferCodecsInSdp(sdp) {
+    try {
+      var lines = String(sdp || '').split(/\r\n|\n/);
+      var mIndex = -1;
+      for (var i = 0; i < lines.length; i++) {
+        if (lines[i].indexOf('m=video ') === 0) { mIndex = i; break; }
+      }
+      if (mIndex < 0) return sdp;
+      var parts = lines[mIndex].split(' ');
+      if (parts.length < 4) return sdp;
+      var payloads = parts.slice(3);
+      var codecOf = {}, aptOf = {};
+      lines.forEach(function (line) {
+        var rtp = /^a=rtpmap:(\d+) ([^/\s]+)/.exec(line);
+        if (rtp) codecOf[rtp[1]] = rtp[2].toLowerCase();
+        var fmtp = /^a=fmtp:(\d+) .*apt=(\d+)/.exec(line);
+        if (fmtp) aptOf[fmtp[1]] = fmtp[2];
+      });
+      var primaries = payloads.filter(function (pt) { return !aptOf[pt]; });
+      primaries.sort(function (a, b) {
+        return codecRank('video/' + (codecOf[a] || '')) -
+               codecRank('video/' + (codecOf[b] || ''));
+      });
+      var ordered = [];
+      primaries.forEach(function (pt) {
+        ordered.push(pt);
+        payloads.forEach(function (other) {
+          if (aptOf[other] === pt) ordered.push(other);
+        });
+      });
+      payloads.forEach(function (pt) {
+        if (ordered.indexOf(pt) < 0) ordered.push(pt);
+      });
+      lines[mIndex] = parts.slice(0, 3).concat(ordered).join(' ');
+      return lines.join('\r\n');
+    } catch (_) {
+      return sdp;
+    }
+  }
+
+  // Vigia da mídia no visualizador: sem frames decodificados depois do
+  // prazo, pede recuperação ao host (nova captura/chamada) em vez de
+  // ficar na tela preta silenciosa. Limite de tentativas evita loop.
+  function mediaWatchdogDecision(ctx) {
+    var c = ctx || {};
+    if ((c.framesDecoded || 0) > 0 && (c.videoWidth || 0) > 0) return 'ok';
+    if ((c.elapsedMs || 0) < (c.timeoutMs || 6000)) return 'wait';
+    if ((c.retries || 0) < (c.maxRetries == null ? 2 : c.maxRetries)) return 'restart';
+    return 'give-up';
+  }
+
+  // Estado honesto da sessão para a UI: só é "conectado/AO VIVO" quando
+  // o canal de dados está aberto E a mídia está fluindo (frames reais).
+  // Antes disso é "conectando" — nunca parecer conectado sem estar.
+  function sessionUiState(ctx) {
+    var c = ctx || {};
+    if (!c.hasSession) return 'idle';
+    if (c.dataOpen && c.mediaFlowing) return 'live';
+    if (c.dataOpen && c.mediaFailed) return 'media-failed';
+    return 'connecting';
+  }
+
   // ---- Mouse rápido: coalescência e descarte de movimento velho ----
   // Só a posição mais recente importa; movimento com sequência menor ou
   // igual à última aplicada (ou à de um clique) é velho e é descartado.
@@ -614,6 +731,11 @@
     createAdaptiveState: createAdaptiveState,
     adaptiveStep: adaptiveStep,
     scaleResolutionDownBy: scaleResolutionDownBy,
+    incomingCallDecision: incomingCallDecision,
+    orderVideoCodecs: orderVideoCodecs,
+    preferCodecsInSdp: preferCodecsInSdp,
+    mediaWatchdogDecision: mediaWatchdogDecision,
+    sessionUiState: sessionUiState,
     createMouseCoalescer: createMouseCoalescer,
     uniqueFileName: uniqueFileName,
     normalizeFavorite: normalizeFavorite,
