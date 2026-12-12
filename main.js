@@ -396,6 +396,26 @@ ipcMain.handle('notify-session', (_event, info) => {
   return true;
 });
 
+// Minimizar/restaurar no PC controlado (1.6.4): a janela sai da frente
+// ao aceitar a sessão e volta ao encerrar. Não é modo oculto: o ícone
+// continua na barra de tarefas, a notificação de sessão já foi exibida
+// e restaurar é um clique. backgroundThrottling desligado garante que
+// captura/timers não pausem com a janela minimizada.
+ipcMain.handle('session-window', (_event, action) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (action === 'minimize') {
+    if (!mainWindow.isMinimized()) mainWindow.minimize();
+    return true;
+  }
+  if (action === 'restore') {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    return true;
+  }
+  return false;
+});
+
 // ---------------- Injeção de mouse e teclado (nut-js) ----------------
 let nut = null;
 let nutLoadError = null;
