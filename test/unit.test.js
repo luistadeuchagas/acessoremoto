@@ -389,28 +389,38 @@ assert.strictEqual(lib.incomingCallDecision(
   { role: 'viewer', hasDataConn: true, samePeer: false, connecting: false }), 'reject');
 assert.strictEqual(lib.incomingCallDecision(
   { role: 'host', hasDataConn: true, samePeer: true, connecting: false }), 'reject');
-// Codecs seguros: H264, VP8, VP9 por último, RTX colado no seu codec.
-const capsFixture = [
-  { mimeType: 'video/VP8' }, { mimeType: 'video/rtx' },
-  { mimeType: 'video/VP9' }, { mimeType: 'video/rtx' },
-  { mimeType: 'video/H264' }, { mimeType: 'video/rtx' },
-  { mimeType: 'video/red' }, { mimeType: 'video/ulpfec' }
-];
-assert.deepStrictEqual(
-  lib.orderVideoCodecs(capsFixture).map(c => c.mimeType),
-  ['video/H264', 'video/rtx', 'video/VP8', 'video/rtx',
-   'video/VP9', 'video/rtx', 'video/red', 'video/ulpfec']);
-// SDP: payloads reordenados na mesma ordem, RTX após o codec associado.
-const sdpFixture = [
-  'v=0', 'm=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99 102 103 104 105',
-  'a=rtpmap:96 VP8/90000', 'a=rtpmap:97 rtx/90000', 'a=fmtp:97 apt=96',
-  'a=rtpmap:98 VP9/90000', 'a=rtpmap:99 rtx/90000', 'a=fmtp:99 apt=98',
-  'a=rtpmap:102 H264/90000', 'a=rtpmap:103 rtx/90000', 'a=fmtp:103 apt=102',
-  'a=rtpmap:104 red/90000', 'a=rtpmap:105 ulpfec/90000'
-].join('\r\n');
-assert.ok(lib.preferCodecsInSdp(sdpFixture)
-  .includes('m=video 9 UDP/TLS/RTP/SAVPF 102 103 96 97 98 99 104 105'));
-assert.strictEqual(lib.preferCodecsInSdp('sem video'), 'sem video');
+// Auditoria 1.6.2: sem forçar codec/SDP (funções removidas) e com
+// TURN restaurado — config só-STUN sobrescrevia o padrão do PeerJS e
+// a mídia podia nunca conectar em NAT simétrico/firewall.
+assert.strictEqual(lib.orderVideoCodecs, undefined);
+assert.strictEqual(lib.preferCodecsInSdp, undefined);
+const turnServers = lib.ICE_SERVERS.filter(srv =>
+  JSON.stringify(srv.urls).includes('turn:'));
+assert.ok(turnServers.length >= 1, 'ICE precisa de TURN');
+assert.ok(turnServers.every(srv => srv.username && srv.credential));
+assert.ok(lib.ICE_SERVERS.some(srv =>
+  JSON.stringify(srv.urls).includes('stun:')));
+// Sender: nenhum parâmetro antes de a mídia fluir de verdade.
+const prof720 = lib.ADAPTIVE_LADDER[3];
+assert.strictEqual(lib.senderQualityPlan(
+  { connected: false, framesEncoded: 100, profile: prof720 }), null);
+assert.strictEqual(lib.senderQualityPlan(
+  { connected: true, framesEncoded: 0, profile: prof720 }), null);
+assert.deepStrictEqual(lib.senderQualityPlan({
+  connected: true, framesEncoded: 50, profile: prof720,
+  bitrate: 2000000, sourceWidth: 1280, sourceHeight: 720
+}), { maxBitrate: 2000000, maxFramerate: 30, scaleResolutionDownBy: 1 });
+assert.strictEqual(lib.senderQualityPlan({
+  connected: true, framesEncoded: 50,
+  profile: lib.ADAPTIVE_LADDER[1], sourceWidth: 1280, sourceHeight: 720
+}).scaleResolutionDownBy, 1.5);
+// Mouse com fallback: sem imagem, usa o tamanho do monitor remoto.
+const fallbackPoint = lib.pointForVideo(640, 360,
+  { left: 0, top: 0, width: 1280, height: 720 }, 0, 0,
+  { width: 1920, height: 1080 });
+assert.ok(fallbackPoint && Math.abs(fallbackPoint.x - 0.5) < 0.01);
+assert.strictEqual(lib.pointForVideo(640, 360,
+  { left: 0, top: 0, width: 1280, height: 720 }, 0, 0, null), null);
 // Vigia de mídia: sem frames pede recuperação, com limite.
 assert.strictEqual(lib.mediaWatchdogDecision(
   { elapsedMs: 1000, framesDecoded: 0, videoWidth: 0, retries: 0 }), 'wait');
@@ -429,6 +439,6 @@ assert.strictEqual(lib.sessionUiState(
 assert.strictEqual(lib.sessionUiState(
   { hasSession: true, dataOpen: true, mediaFlowing: false, mediaFailed: true }),
   'media-failed');
-// Sem frames, o mouse não tem como ser calculado (era o sintoma junto).
+// Sem frames e sem fallback, normalizePoint continua nulo.
 assert.strictEqual(lib.normalizePoint(100, 100,
   { left: 0, top: 0, width: 1280, height: 720 }, 0, 0), null);
