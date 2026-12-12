@@ -135,7 +135,10 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      // Sem throttling: captura/timers da sessão não podem pausar com
+      // a janela coberta ou minimizada no PC controlado.
+      backgroundThrottling: false
     }
   });
   mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
@@ -148,6 +151,8 @@ app.whenReady().then(() => {
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
     callback(['media', 'display-capture'].includes(permission));
   });
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) =>
+    ['media', 'display-capture'].includes(permission));
 
   createWindow();
   app.on('activate', () => {
